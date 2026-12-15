@@ -57,10 +57,44 @@ def render(answer: qa.Answer) -> str:
     return "\n\n".join(out)
 
 
+LIMIT = 3900          # Telegram rejects anything over 4096 characters
+
+
+def split_message(text, limit=LIMIT):
+    """Break a long answer into messages Telegram will accept.
+
+    A table sits inside <pre>...</pre>, and a message with an unclosed tag is
+    rejected, so a split inside the table closes the block and reopens it in the
+    next message. That keeps a long vendor list readable instead of failing.
+    """
+    if len(text) <= limit:
+        return [text]
+    parts, chunk, in_pre = [], [], False
+    for line in text.split("\n"):
+        extra = len(line) + 1 + (len("</pre>") if in_pre else 0)
+        if sum(len(x) + 1 for x in chunk) + extra > limit and chunk:
+            body = "\n".join(chunk)
+            if in_pre:
+                body += "</pre>"
+            parts.append(body)
+            chunk = ["<pre>"] if in_pre else []
+        chunk.append(line)
+        if "<pre>" in line:
+            in_pre = True
+        if "</pre>" in line:
+            in_pre = False
+    if chunk:
+        parts.append("\n".join(chunk))
+    return parts
+
+
 def send(token, chat_id, text):
-    requests.post(API.format(token=token, method="sendMessage"),
-                  json={"chat_id": chat_id, "text": text, "parse_mode": "HTML",
-                        "disable_web_page_preview": True}, timeout=30)
+    for part in split_message(text):
+        resp = requests.post(API.format(token=token, method="sendMessage"),
+                             json={"chat_id": chat_id, "text": part, "parse_mode": "HTML",
+                                   "disable_web_page_preview": True}, timeout=30)
+        if resp.status_code != 200:
+            print("send failed:", resp.status_code, resp.text[:200])
 
 
 def run(token):
