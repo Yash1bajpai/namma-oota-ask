@@ -7,7 +7,13 @@ stitches the frames into a video. Nothing is mocked: the frames are the app runn
 against `db/namma.db`.
 
     python3 demo/record.py
+    python3 demo/verify.py      # every figure on screen must match what the engine returns
     ffmpeg -f concat -safe 0 -i list.txt -vf "fps=25,scale=1000:-2" -c:v libx264 demo.mp4
+
+`record.py` also saves what the page rendered for each answer (`frames/answers.json`).
+`verify.py` re-runs the same six questions through the engine and fails if any headline
+or table cell on screen is not what the code returns, so the recording cannot drift from
+the build it was made from.
 
 Questions asked, in order:
 
