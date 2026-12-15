@@ -650,68 +650,6 @@ def purchases_by_location(con, location=None):
                "you would expect when one kitchen buys for eight outlets."])
 
 
-# --------------------------------------------------------- comparisons
-
-
-def sales_by_month(con, outlet=None, worst=False):
-    where, params = ("WHERE outlet = ?", (outlet,)) if outlet else ("", ())
-    sql = f"""SELECT month, SUM(net_sales) AS net_sales, SUM(orders) AS orders
-              FROM daily_sales {where} GROUP BY month ORDER BY MIN(date)"""
-    rows = q(con, sql, params)
-    out = [(r["month"], inr(r["net_sales"]), f"{r['orders']:,}") for r in rows]
-    best = (min if worst else max)(rows, key=lambda r: r["net_sales"]) if rows else None
-    label = outlet or "the chain"
-    word = "Worst" if worst else "Best"
-    return Result(
-        headline=(f"{word} month for {label}: {best['month']} at INR {inr(best['net_sales'])}"
-                  if best else "No data"),
-        columns=["Month", "Net sales", "Orders"], rows=out, sql=sql, params=tuple(params))
-
-
-def sales_per_seat(con, month=None):
-    """Net sales divided by covers the outlet can hold: the fairest way to compare a
-    90-seat casual dining room with a 12-seat takeaway counter."""
-    where, params = ("WHERE d.month = ?", (month,)) if month else ("", ())
-    sql = f"""SELECT d.outlet, o.seats, SUM(d.net_sales) AS net_sales,
-                     SUM(d.net_sales) / o.seats AS per_seat
-              FROM daily_sales d JOIN outlets o ON o.code = d.outlet_code
-              {where}
-              GROUP BY d.outlet, o.seats ORDER BY per_seat DESC"""
-    rows = q(con, sql, params)
-    out = [(r["outlet"], r["seats"], inr(r["net_sales"]), inr(r["per_seat"])) for r in rows]
-    top = rows[0] if rows else None
-    return Result(
-        headline=(f"Sales per seat, {month or 'Sep-Nov 2026'}: {top['outlet']} leads at "
-                  f"INR {inr(top['per_seat'])} per seat" if top else "No data"),
-        columns=["Outlet", "Seats", "Net sales", "Per seat"], rows=out, sql=sql,
-        params=tuple(params),
-        notes=["Seats come from the outlet master; a takeaway counter with 12 seats will "
-               "always look strong per seat, which is the point of the comparison."])
-
-
-def vendor_payments(con, month=None):
-    where, params = ["category = 'vendor_payment'"], []
-    if month:
-        where.append("substr(txn_date,1,7) = ?"); params.append(_ym(month))
-    clause = " AND ".join(where)
-    sql = f"""SELECT COUNT(*) AS payments, SUM(withdrawal) AS paid FROM bank_statement
-              WHERE {clause}"""
-    r = q(con, sql, params)[0]
-    bills = q(con, f"""SELECT COUNT(*) AS n, SUM(amount_paid) AS v FROM purchase_invoices
-                       {('WHERE substr(invoice_date,1,7) = ?' if month else '')}""",
-              ((_ym(month),) if month else ()))[0]
-    rows = [("Paid to vendors from the bank", inr(r["paid"] or 0)),
-            (f"Across {r['payments']} transfers", ""),
-            ("Recorded against bills as paid", inr(bills["v"] or 0)),
-            (f"Across {bills['n']} bills", "")]
-    return Result(
-        headline=f"Vendor payments from the bank, {month or 'Sep-Nov 2026'}: "
-                 f"INR {inr(r['paid'] or 0)}",
-        columns=["Measure", ""], rows=rows, sql=sql, params=tuple(params),
-        notes=["Two views of the same money: what left the bank, and what the accounts "
-               "team marked as paid on the bills."])
-
-
 # ------------------------------------------------------ cash reconciliation
 
 
