@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: namma-oota-ask
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python3 src/ingest.py && python3 src/web.py
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.6
