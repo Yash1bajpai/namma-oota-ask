@@ -201,6 +201,61 @@ def load_payouts(cur):
     return n
 
 
+def match_payouts(cur):
+    """Pair each settlement with the bank credit that paid it.
+
+    Settlement-level, not date-level: the aggregator pays one credit per settlement
+    on the payout date, so a settlement either has a credit, has one that arrived
+    light, or has none. Exact amounts are matched first, then the nearest credit
+    within 10% of the settlement value, so a credit that came in short still pairs
+    with the settlement it belongs to instead of shifting onto its neighbour.
+    """
+    settlements = {}
+    for sid, agg, date, expected in cur.execute(
+            "SELECT settlement_id, aggregator, payout_date, payout_expected FROM payouts"):
+        settlements.setdefault((agg, date), []).append((expected, sid))
+    credits = {}
+    for agg, date, amount in cur.execute(
+            "SELECT party, txn_date, deposit FROM bank_statement "
+            "WHERE category = 'aggregator_receipt'"):
+        credits.setdefault((agg, date), []).append(amount)
+
+    for key, rows in settlements.items():
+        rows.sort()
+        available = sorted(credits.get(key, []))
+        used = [False] * len(available)
+        picked = {}
+        # Pass 1: exact amounts. A credit that matches a settlement to the paisa is
+        # that settlement's credit, so every exact pair is made before any guess.
+        for expected, sid in rows:
+            for i, amount in enumerate(available):
+                if not used[i] and abs(amount - expected) < 0.01:
+                    used[i] = True
+                    picked[sid] = i
+                    break
+        # Pass 2: whatever is left, take the nearest credit within 10% of the value.
+        # That is a credit that arrived light, not a different settlement's money.
+        for expected, sid in rows:
+            if sid in picked:
+                continue
+            best = None
+            for i, amount in enumerate(available):
+                if not used[i] and abs(amount - expected) < expected * 0.10:
+                    if best is None or abs(available[best] - expected) > abs(amount - expected):
+                        best = i
+            if best is not None:
+                used[best] = True
+                picked[sid] = best
+        for expected, sid in rows:
+            if sid in picked:
+                received = available[picked[sid]]
+                cur.execute("INSERT INTO payout_receipts VALUES (?,?,?,?,?,?,1)",
+                            (sid, key[0], key[1], expected, received, expected - received))
+            else:
+                cur.execute("INSERT INTO payout_receipts VALUES (?,?,?,?,?,?,0)",
+                            (sid, key[0], key[1], expected, None, expected))
+
+
 def load_vendors(cur):
     header, body = read_csv("vendors.csv")
     for row in body:
@@ -507,6 +562,7 @@ def build(db_path=DB_PATH):
             if mid:
                 MID_TO_OUTLET[mid] = name
     counts["bank_statement"] = load_bank_statement(cur)
+    match_payouts(cur)
     record_quality(cur)
     con.commit()
     con.close()
