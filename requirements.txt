@@ -1,0 +1,5 @@
+# Standard library only, Python 3.10+.
+# requests and websocket-client are needed for the optional Telegram adapter and the
+# demo recorder, not for the bot itself.
+requests>=2.28        # only for src/telegram_bot.py
+websocket-client>=1.6 # only for demo/record.py

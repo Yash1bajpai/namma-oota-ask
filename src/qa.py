@@ -1,0 +1,522 @@
+"""Question in, answer out.
+
+The bot is deliberately not a language model guessing at numbers. It reads the
+question for three things - what is being asked (intent), which period, and
+which outlet / channel / vendor - then runs the one SQL query that answers it.
+If it cannot place the question, it says so and lists what it can answer. That
+is why every number in a reply can be traced back to rows in the sheet.
+
+Follow-ups work because each chat keeps the last intent and its filters, so
+"and for Indiranagar?" re-runs the same question with one thing changed.
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+
+import metrics as m
+
+MONTH_WORDS = {
+    "sep": "Sep-2026", "sept": "Sep-2026", "september": "Sep-2026",
+    "oct": "Oct-2026", "october": "Oct-2026",
+    "nov": "Nov-2026", "november": "Nov-2026",
+}
+CHANNELS = {
+    "dine-in": "Dine-in", "dine in": "Dine-in", "dinein": "Dine-in", "dine": "Dine-in",
+    "takeaway": "Takeaway", "take away": "Takeaway", "take-away": "Takeaway",
+    "swiggy": "Swiggy", "zomato": "Zomato", "catering": "Catering",
+}
+OUTLET_WORDS = {
+    "koramangala": "Koramangala", "kormangala": "Koramangala", "koramangla": "Koramangala",
+    "indiranagar": "Indiranagar", "indira nagar": "Indiranagar", "indranagar": "Indiranagar",
+    "hsr": "HSR Layout", "hsr layout": "HSR Layout",
+    "whitefield": "Whitefield", "jayanagar": "Jayanagar",
+    "jp nagar": "JP Nagar", "jpnagar": "JP Nagar",
+    "malleshwaram": "Malleshwaram", "malleswaram": "Malleshwaram",
+    "electronic city": "Electronic City", "ecity": "Electronic City",
+    "blr01": "Koramangala", "blr02": "Indiranagar", "blr03": "HSR Layout",
+    "blr04": "Whitefield", "blr05": "Jayanagar", "blr06": "JP Nagar",
+    "blr07": "Malleshwaram", "blr08": "Electronic City",
+}
+
+VENDOR_STOP = {"pvt", "ltd", "limited", "and", "co", "company", "sri", "shri", "shree",
+               "enterprises", "traders", "agencies", "sons", "india", "services",
+               "suppliers", "products", "works", "llp"}
+
+
+@dataclass
+class Answer:
+    text: str
+    columns: list[str] = field(default_factory=list)
+    rows: list[tuple] = field(default_factory=list)
+    result: m.Result | None = None
+    intent: str = ""
+    params: dict = field(default_factory=dict)
+    refusals: list[str] = field(default_factory=list)
+
+
+@dataclass
+class Session:
+    last_intent: str = ""
+    last_params: dict = field(default_factory=dict)
+
+
+# ------------------------------------------------------------------ parsing
+
+
+def norm(text):
+    s = text.lower()
+    s = re.sub(r"[^a-z0-9 ]", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def find_month(text):
+    t = norm(text)
+    if re.search(r"\blast month\b|\bprevious month\b", t):
+        return "Nov-2026"
+    if re.search(r"\bthis month\b|\bcurrent month\b", t):
+        return "Nov-2026"
+    for word, month in MONTH_WORDS.items():
+        if re.search(rf"\b{word}\b", t):
+            return month
+    return None
+
+
+def find_outlet(text):
+    t = norm(text)
+    best = None
+    for phrase, outlet in OUTLET_WORDS.items():
+        if re.search(rf"\b{re.escape(phrase)}\b", t):
+            if best is None or len(phrase) > len(best[0]):
+                best = (phrase, outlet)
+    return best[1] if best else None
+
+
+def find_channel(text):
+    t = norm(text)
+    for phrase in sorted(CHANNELS, key=len, reverse=True):
+        if re.search(rf"\b{re.escape(phrase)}\b", t):
+            return CHANNELS[phrase]
+    return None
+
+
+def find_vendor(con, text):
+    t = " " + norm(text) + " "
+    hits = []
+    for row in m.q(con, "SELECT vendor_id, name FROM vendors"):
+        tokens = [w for w in norm(row["name"]).split() if w not in VENDOR_STOP and len(w) > 3]
+        if not tokens:
+            continue
+        matched = sum(1 for w in tokens if w in t)
+        if matched >= 2 or (matched == 1 and len(tokens) <= 2):
+            hits.append((matched, len(tokens), row["vendor_id"], row["name"]))
+    if not hits:
+        return None
+    hits.sort(key=lambda h: (-h[0], h[1]))
+    return hits[0][2], hits[0][3]
+
+
+def has(text, *words):
+    t = norm(text)
+    return any(re.search(rf"\b{re.escape(w)}\b", t) for w in words)
+
+
+# ------------------------------------------------------------------ answers
+
+
+def _table(res):
+    return res.headline, res.columns, res.rows
+
+
+def answer_help():
+    lines = [
+        "Ask me about the Namma Oota books for Sep-Nov 2026. I answer from the sheet, "
+        "and I show the query behind any number if you ask.",
+        "",
+        "Things I can do:",
+        "- Sales: \"net sales in October\", \"which outlet did best last month\", "
+        "\"how did Koramangala do in September\", \"sales by channel\"",
+        "- Aggregators: \"how much did Zomato pay us in October, and does it match our sales\", "
+        "\"compare Zomato payouts to sales for each outlet in October\"",
+        "- Payables: \"which vendors haven't we paid\", \"how much do we owe Malnad\", "
+        "\"which vendors are overdue and what happens to cash if we pay them this week\"",
+        "- Cash and bank: \"cash vs UPI split\", \"bank balance\", \"cash variance\", \"petty cash\"",
+        "- Catering: \"catering receivable\"",
+        "- Data: \"what is messy in this data\", \"show working\"",
+    ]
+    return Answer(text="\n".join(lines), intent="help")
+
+
+def answer_working(session, last_answer):
+    if not last_answer or not last_answer.result:
+        return Answer(text="Ask me a question first, then say \"show working\" and I will "
+                           "show the query and the rows behind the answer.", intent="working")
+    r = last_answer.result
+    text = ["How that number was produced.", "", "Query:", r.sql.strip()]
+    if r.params:
+        text += ["", "Parameters: " + str(r.params)]
+    text += ["", "Row count returned: %d" % len(r.rows)]
+    text += ["", "Every figure is a SQL aggregate over the tab named in the FROM clause, "
+                 "so the same query in any SQLite client returns the same number."]
+    return Answer(text="\n".join(text), intent="working")
+
+
+def answer_sales(con, month=None, outlet=None, channel=None):
+    if outlet and not month:
+        res = m.sales_summary(con, None, outlet, channel)
+        return Answer(res.headline, res.columns, res.rows, res, "sales_total",
+                      {"month": None, "outlet": outlet, "channel": channel})
+    res = m.sales_summary(con, month, outlet, channel)
+    return Answer(res.headline, res.columns, res.rows, res, "sales_total",
+                  {"month": month, "outlet": outlet, "channel": channel})
+
+
+def answer_sales_by_channel(con, month=None, outlet=None):
+    res = m.sales_by_channel(con, month, outlet)
+    return Answer(res.headline, res.columns, res.rows, res, "sales_channel",
+                  {"month": month, "outlet": outlet})
+
+
+def answer_sales_rank(con, month=None, worst=False):
+    res = m.sales_by_outlet(con, month, order="asc" if worst else "desc")
+    return Answer(res.headline, res.columns, res.rows, res, "sales_rank", {"month": month})
+
+
+def answer_payout(con, aggregator=None, month=None):
+    """Payout, plus the "does it match our sales" half of their example question."""
+    t, sql, params = m._payout_totals(con, aggregator, month, "payout_date")
+    agg_label = aggregator or "Swiggy and Zomato"
+    when = month or "Sep-Nov 2026"
+    deductions = sum((t["commission"] or 0, t["gst_on_commission"] or 0, t["penalties"] or 0,
+                      t["ads"] or 0, t["tds"] or 0))
+    headline = (f"{agg_label} payout dated in {when}: INR {m.inr(t['expected'] or 0)} "
+                f"expected across {t['settlements']} settlements")
+    rows = [
+        ("Net order value (what customers paid)", m.inr(t["net_order_value"] or 0)),
+        ("Less commission", m.inr(-(t["commission"] or 0))),
+        ("Less GST on commission", m.inr(-(t["gst_on_commission"] or 0))),
+        ("Less penalties", m.inr(-(t["penalties"] or 0))),
+        ("Less ads / promotions", m.inr(-(t["ads"] or 0))),
+        ("Less TDS 194-O", m.inr(-(t["tds"] or 0))),
+        ("Payout expected", m.inr(t["expected"] or 0)),
+    ]
+    notes = [f"{t['settlements']} settlements, {t['orders'] or 0:,} orders."]
+
+    if aggregator and month:
+        ours = m.q(con, """SELECT SUM(net_sales) AS v FROM daily_sales
+                           WHERE channel = ? AND month = ?""", (aggregator, month))[0]["v"] or 0
+        weeks = m.q(con, """SELECT SUM(net_order_value) AS v FROM payouts
+                            WHERE aggregator = ? AND substr(period_to,1,7) = ?""",
+                    (aggregator, m._ym(month)))[0]["v"] or 0
+        bank = m.q(con, """SELECT SUM(deposit) AS v FROM bank_statement
+                           WHERE category='aggregator_receipt' AND party = ?
+                             AND substr(txn_date,1,7) = ?""",
+                   (aggregator, m._ym(month)))[0]["v"] or 0
+        rows = [
+            (f"Our {aggregator} sales in {month}, from the POS", m.inr(ours)),
+            (f"{aggregator} net order value, settlement weeks ending in {month}", m.inr(weeks)),
+            ("Difference between the two (week-vs-month timing)", m.inr(weeks - ours)),
+            ("Commission, GST, penalties, ads and TDS on those settlements",
+             m.inr(-deductions)),
+            ("Payout expected", m.inr(t["expected"] or 0)),
+            (f"Credited to the bank during {month}", m.inr(bank)),
+            ("Still to arrive", m.inr((t["expected"] or 0) - bank)),
+        ]
+        headline = (f"{aggregator} in {month}: INR {m.inr(t['expected'] or 0)} payable, "
+                    f"INR {m.inr(bank)} reached the bank, our own sales were "
+                    f"INR {m.inr(ours)}")
+        notes = [
+            "Two clocks: our sales are daily, their settlements are weekly runs that "
+            "straddle month ends, which is why their order value for October weeks is "
+            "not the same as our October sales.",
+            "Across the whole period the two sheets do agree: their net order value equals "
+            "our POS sales to the rupee once you stop at 29 Nov, because their last "
+            "settlement week ends there and 30 Nov is not settled yet.",
+            "Ask 'show working' to see the query.",
+        ]
+    return Answer(headline, ["Measure", "INR"], rows,
+                  m.Result(headline=headline, columns=["Measure", "INR"], rows=rows,
+                           sql=sql, params=params, notes=notes),
+                  "payout", {"aggregator": aggregator, "month": month})
+
+
+def answer_payout_vs_sales(con, aggregator="Zomato", month="Oct-2026"):
+    res = m.payout_vs_sales_by_outlet(con, aggregator, month)
+    return Answer(res.headline, res.columns, res.rows, res, "payout_vs_sales",
+                  {"aggregator": aggregator, "month": month})
+
+
+def answer_month_compare(con, outlet=None):
+    res = m.sales_by_month(con, outlet)
+    return Answer(res.headline, res.columns, res.rows, res, "month_compare",
+                  {"outlet": outlet})
+
+
+def answer_per_seat(con, month=None):
+    res = m.sales_per_seat(con, month)
+    return Answer(res.headline, res.columns, res.rows, res, "per_seat", {"month": month})
+
+
+def answer_vendor_payments(con, month=None):
+    res = m.vendor_payments(con, month)
+    return Answer(res.headline, res.columns, res.rows, res, "vendor_payments",
+                  {"month": month})
+
+
+def answer_payables(con, outlet=None, vendor=None):
+    if vendor:
+        vendor_id, name = vendor
+        res = m.vendor_detail(con, vendor_id)
+        return Answer(res.headline, res.columns, res.rows, res, "vendor_detail",
+                      {"vendor_id": vendor_id})
+    res = m.payables(con, outlet)
+    return Answer(res.headline, res.columns, res.rows, res, "payables", {"outlet": outlet})
+
+
+def answer_overdue_cash(con):
+    res = m.overdue_cash_impact(con)
+    return Answer(res.headline, res.columns, res.rows, res, "overdue_cash", {})
+
+
+def answer_tender(con, month=None, outlet=None):
+    res = m.tender_split(con, month, outlet)
+    return Answer(res.headline, res.columns, res.rows, res, "tender",
+                  {"month": month, "outlet": outlet})
+
+
+def answer_bank(con, month=None):
+    res = m.bank_summary(con, month)
+    return Answer(res.headline, res.columns, res.rows, res, "bank", {"month": month})
+
+
+def answer_variance(con, outlet=None):
+    res = m.cash_upi_variance(con, outlet)
+    return Answer(res.headline, res.columns, res.rows, res, "variance", {"outlet": outlet})
+
+
+def answer_petty(con, month=None, outlet=None):
+    res = m.petty_cash(con, month, outlet)
+    return Answer(res.headline, res.columns, res.rows, res, "petty",
+                  {"month": month, "outlet": outlet})
+
+
+def answer_catering(con):
+    res = m.catering_receivable(con)
+    return Answer(res.headline, res.columns, res.rows, res, "catering", {})
+
+
+def answer_quality(con):
+    res = m.data_quality(con)
+    return Answer(res.headline, res.columns, res.rows, res, "quality", {})
+
+
+# ------------------------------------------------------------- the router
+
+
+def route(con, question, session=None, last_answer=None):
+    answer = _route(con, question, session, last_answer)
+    if session is not None and answer.intent not in ("help", "working", "refused"):
+        session.last_intent = answer.intent
+        session.last_params = {k: v for k, v in answer.params.items() if k != "notes"}
+    return answer
+
+
+def _route(con, question, session=None, last_answer=None):
+    session = session or Session()
+    text = question or ""
+    t = norm(text)
+
+    if not t:
+        return answer_help()
+    if has(t, "help", "what can you do", "what can i ask"):
+        return answer_help()
+    if has(t, "why", "working", "source", "sql", "query", "how do you know", "show the numbers"):
+        return answer_working(session, last_answer)
+
+    month = find_month(t)
+    outlet = find_outlet(t)
+    channel = find_channel(t)
+    aggregator = channel if channel in ("Swiggy", "Zomato") else None
+    vendor = find_vendor(con, t)
+    follow = bool(re.match(r"^(and|what about|same for|only|now)\b", t)) or len(t.split()) <= 3
+
+    # ---- follow-up: reuse the last question with one thing changed
+    if follow and session.last_intent and session.last_intent not in ("help", "working"):
+        params = dict(session.last_params)
+        if month:
+            params["month"] = month
+        if outlet:
+            params["outlet"] = outlet
+        if aggregator:
+            params["aggregator"] = aggregator
+        if params != session.last_params:
+            return _rerun(con, session.last_intent, params)
+        if has(t, "match", "compare", "same", "again", "explain", "more"):
+            return _rerun(con, session.last_intent, params)
+
+    # ---- "does it match our sales" straight after a payout answer
+    if has(t, "match") and session.last_intent in ("payout", "payout_vs_sales"):
+        return _rerun(con, session.last_intent, dict(session.last_params))
+
+    # ---- a forecast is not in the data, and pretending otherwise is the one
+    #      thing that would make every other answer untrustworthy
+    if has(t, "will", "forecast", "predict", "expect", "next month", "next quarter",
+           "next year", "should we", "budget for"):
+        return _forecast_refusal()
+
+    # ---- data quality
+    if has(t, "messy", "dirty", "quality", "assumption", "what is wrong", "what s wrong",
+           "missing", "duplicate"):
+        return answer_quality(con)
+
+    # ---- what we actually paid vendors, as opposed to what we still owe
+    if has(t, "vendor", "vendors", "suppliers") and has(
+            t, "paid", "pay", "payments", "paid out", "spent"):
+        if has(t, "overdue", "this week", "cash") and has(t, "overdue", "this week"):
+            return answer_overdue_cash(con)
+        if has(t, "owe", "unpaid", "outstanding", "pending", "overdue", "haven", "havent",
+               "not paid", "yet to pay", "due"):
+            return answer_payables(con, outlet, vendor)
+        return answer_vendor_payments(con, month)
+
+    # ---- payables
+    if has(t, "owe", "owes", "owed", "payable", "payables", "unpaid", "outstanding",
+           "haven t paid", "havent paid", "not paid", "pending"):
+        if has(t, "overdue", "late", "this week", "cash"):
+            return answer_overdue_cash(con)
+        return answer_payables(con, outlet, vendor)
+    if has(t, "overdue", "past due") and has(t, "vendor", "vendors", "pay", "paying"):
+        return answer_overdue_cash(con)
+
+    # ---- aggregator comparison (their bonus question)
+    if aggregator and has(t, "compare", "gap", "each outlet", "per outlet", "outlet"):
+        return answer_payout_vs_sales(con, aggregator, month or "Oct-2026")
+
+    # ---- aggregator payout
+    if aggregator and has(t, "pay", "paid", "payout", "settle", "settled", "received",
+                          "commission", "tds", "match"):
+        return answer_payout(con, aggregator, month)
+
+    # ---- payouts without naming the aggregator
+    if has(t, "payout", "payouts", "settlement", "settlements", "aggregator",
+           "aggregators") and not aggregator:
+        return answer_payout(con, None, month)
+
+    # ---- best month
+    if has(t, "month", "months") and not has(t, "outlet", "outlets", "store", "branch") \
+            and has(t, "best", "worst", "compare", "trend", "which", "each", "every"):
+        return answer_month_compare(con, outlet)
+
+    # ---- sales per seat
+    if has(t, "seat", "seats", "per seat", "covers", "capacity"):
+        return answer_per_seat(con, month)
+
+    # ---- best / worst outlet
+    if has(t, "outlet", "outlets", "store", "stores", "branch", "branches") and has(
+            t, "best", "top", "highest", "worst", "lowest", "bottom", "rank", "ranking",
+            "performing"):
+        return answer_sales_rank(con, month, worst=has(t, "worst", "lowest", "bottom"))
+
+    # ---- catering receivable
+    if has(t, "catering") and has(t, "receivable", "collected", "due", "outstanding", "pending"):
+        return answer_catering(con)
+
+    # ---- bank
+    if has(t, "bank", "closing balance", "balance in the bank", "how much cash do we have",
+           "how much money do we have"):
+        return answer_bank(con, month)
+
+    # ---- cash / UPI variance
+    if has(t, "variance", "mismatch", "difference", "short", "excess") and has(
+            t, "cash", "upi", "counter", "closing"):
+        return answer_variance(con, outlet)
+
+    # ---- petty cash
+    if has(t, "petty"):
+        return answer_petty(con, month, outlet)
+
+    # ---- tender split
+    if has(t, "cash", "upi", "card", "tender", "split") and has(
+            t, "split", "breakdown", "how much", "mix"):
+        return answer_tender(con, month, outlet)
+
+    # ---- sales by channel
+    if has(t, "channel", "channels") and has(t, "sales", "revenue", "billed", "by",
+                                              "breakdown", "split", "mix"):
+        return answer_sales_by_channel(con, month, outlet)
+
+    # ---- sales
+    if has(t, "sales", "sale", "revenue", "turnover", "billed", "did", "doing", "performance"):
+        return answer_sales(con, month, outlet, channel)
+
+    # ---- nothing matched
+    return _refuse(text, month, outlet, channel)
+
+
+def _rerun(con, intent, params):
+    if intent == "sales_total":
+        return answer_sales(con, params.get("month"), params.get("outlet"), params.get("channel"))
+    if intent == "sales_channel":
+        return answer_sales(con, params.get("month"), params.get("outlet"), None)
+    if intent == "sales_rank":
+        if params.get("outlet"):
+            return answer_sales(con, params.get("month"), params.get("outlet"), None)
+        return answer_sales_rank(con, params.get("month"))
+    if intent == "payout":
+        return answer_payout(con, params.get("aggregator"), params.get("month"))
+    if intent == "payout_vs_sales":
+        return answer_payout_vs_sales(con, params.get("aggregator") or "Zomato",
+                                      params.get("month") or "Oct-2026")
+    if intent == "payables":
+        return answer_payables(con, params.get("outlet"))
+    if intent == "tender":
+        return answer_tender(con, params.get("month"), params.get("outlet"))
+    if intent == "variance":
+        return answer_variance(con, params.get("outlet"))
+    if intent == "petty":
+        return answer_petty(con, params.get("month"), params.get("outlet"))
+    if intent == "month_compare":
+        return answer_month_compare(con, params.get("outlet"))
+    if intent == "per_seat":
+        return answer_per_seat(con, params.get("month"))
+    if intent == "vendor_payments":
+        return answer_vendor_payments(con, params.get("month"))
+    if intent == "bank":
+        return answer_bank(con, params.get("month"))
+    return answer_help()
+
+
+def _forecast_refusal():
+    msg = ["I answer what the books say happened, not what will happen.",
+           "",
+           "Sep-Nov 2026 is what I have. I will not put a number on December or next "
+           "quarter, because that would be a guess wearing the same clothes as the "
+           "real figures, and you would have no way to tell them apart.",
+           "",
+           "What I can do instead: show the trend month by month, or show what the "
+           "last three months did for an outlet, channel or vendor."]
+    return Answer("\n".join(msg), intent="refused")
+
+
+def _refuse(text, month, outlet, channel):
+    heard = []
+    if month:
+        heard.append(f"period {month}")
+    if outlet:
+        heard.append(f"outlet {outlet}")
+    if channel:
+        heard.append(f"channel {channel}")
+    msg = ["I cannot answer that from this data, and I would rather say so than guess.", ""]
+    if heard:
+        msg.append("I did catch: " + ", ".join(heard) + ".")
+        msg.append("")
+    msg += [
+        "What I can answer, for Sep-Nov 2026:",
+        "- sales for an outlet, channel or month, and which outlet did best",
+        "- Swiggy and Zomato payouts, and whether they match our sales",
+        "- who we owe, how overdue they are, and what paying them does to cash",
+        "- cash vs UPI vs card, bank balance, cash-counter variances, petty cash",
+        "- catering billed and still to collect",
+        "- what is messy in the data",
+    ]
+    return Answer("\n".join(msg), intent="refused", refusals=msg)
