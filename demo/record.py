@@ -27,7 +27,7 @@ QUESTIONS = [
     "Which vendors haven't we paid, and how much do we owe them?",
     "Which outlet did best last month?",
     "and for Indiranagar?",
-    "Compare Zomato payouts to sales for each outlet in October",
+    "How much cash never reached the bank?",
     "show working",
 ]
 
