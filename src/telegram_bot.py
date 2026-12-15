@@ -134,4 +134,9 @@ if __name__ == "__main__":
     if not TOKEN:
         raise SystemExit("TELEGRAM_BOT_TOKEN is not set. Put it in the environment, "
                          "never in a file in this repo.")
+    if os.environ.get("TELEGRAM_WEBHOOK_SECRET", "").strip():
+        # Telegram rejects getUpdates while a webhook is registered, so polling here
+        # would only fail in a loop. The web server serves the webhook instead.
+        raise SystemExit("TELEGRAM_WEBHOOK_SECRET is set: run src/web.py, which serves "
+                         "the webhook, instead of polling.")
     run(TOKEN)
