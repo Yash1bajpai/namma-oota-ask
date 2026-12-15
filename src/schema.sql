@@ -26,6 +26,12 @@ CREATE TABLE payouts (
   payout_expected REAL, payout_date TEXT, source_row INTEGER
 );
 
+DROP TABLE IF EXISTS payout_receipts;
+CREATE TABLE payout_receipts (
+  settlement_id TEXT PRIMARY KEY, aggregator TEXT, payout_date TEXT,
+  expected REAL, received REAL, difference REAL, matched INTEGER
+);
+
 DROP TABLE IF EXISTS vendors;
 CREATE TABLE vendors (
   vendor_id TEXT PRIMARY KEY, name TEXT, category TEXT, status TEXT, gstin TEXT,
