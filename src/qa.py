@@ -37,6 +37,13 @@ OUTLET_WORDS = {
     "blr01": "Koramangala", "blr02": "Indiranagar", "blr03": "HSR Layout",
     "blr04": "Whitefield", "blr05": "Jayanagar", "blr06": "JP Nagar",
     "blr07": "Malleshwaram", "blr08": "Electronic City",
+    "central kitchen": "Central Kitchen - Bommasandra",
+    "central kitchen - bommasandra": "Central Kitchen - Bommasandra",
+    "bommasandra": "Central Kitchen - Bommasandra",
+    "ck": "Central Kitchen - Bommasandra",
+    "canteen": "Staff Canteen (CK)",
+    "staff canteen": "Staff Canteen (CK)",
+    "staff canteen ck": "Staff Canteen (CK)",
 }
 
 VENDOR_STOP = {"pvt", "ltd", "limited", "and", "co", "company", "sri", "shri", "shree",
@@ -159,6 +166,19 @@ def answer_working(session, last_answer):
     text += ["", "Every figure is a SQL aggregate over the tab named in the FROM clause, "
                  "so the same query in any SQLite client returns the same number."]
     return Answer(text="\n".join(text), intent="working")
+
+
+NO_SALES = ("Central Kitchen - Bommasandra", "Staff Canteen (CK)")
+
+
+def answer_no_sales_here(con, outlet, month=None):
+    """The kitchen and the canteen are cost centres in this sheet, not sales outlets."""
+    res = m.purchases_by_location(con, outlet)
+    total = sum(float(str(r[2]).replace(",", "")) for r in res.rows)
+    headline = (f"{outlet} has no sales rows in the sheet: it is a cost centre. Its "
+                f"purchases are INR {m.inr(total)} in total")
+    return Answer(headline, res.columns, res.rows, res, "no_sales_here",
+                  {"outlet": outlet, "month": month})
 
 
 def answer_sales(con, month=None, outlet=None, channel=None):
@@ -384,6 +404,11 @@ def _route(con, question, session=None, last_answer=None):
            "missing", "duplicate"):
         return answer_quality(con)
 
+    # ---- catering, before the payables branch, because "outstanding" is both
+    if has(t, "catering") and has(t, "receivable", "collected", "due", "outstanding",
+                                  "pending", "owed", "not paid", "unpaid"):
+        return answer_catering(con)
+
     # ---- cash collected against cash banked
     if has(t, "cash") and has(t, "banked", "deposit", "deposits", "reconcil",
                                    "reconciliation", "never reached") and not has(t, "petty"):
@@ -452,10 +477,6 @@ def _route(con, question, session=None, last_answer=None):
             "performing"):
         return answer_sales_rank(con, month, worst=has(t, "worst", "lowest", "bottom"))
 
-    # ---- catering receivable
-    if has(t, "catering") and has(t, "receivable", "collected", "due", "outstanding", "pending"):
-        return answer_catering(con)
-
     # ---- bank
     if has(t, "bank", "closing balance", "balance in the bank", "how much cash do we have",
            "how much money do we have"):
@@ -475,6 +496,10 @@ def _route(con, question, session=None, last_answer=None):
             t, "split", "breakdown", "how much", "mix"):
         return answer_tender(con, month, outlet)
 
+    # ---- a vendor named in the question
+    if vendor and not has(t, "vendor master", "which vendors", "vendors overdue"):
+        return answer_payables(con, outlet, vendor)
+
     # ---- sales by channel
     if has(t, "channel", "channels") and has(t, "sales", "revenue", "billed", "by",
                                               "breakdown", "split", "mix"):
@@ -482,6 +507,8 @@ def _route(con, question, session=None, last_answer=None):
 
     # ---- sales
     if has(t, "sales", "sale", "revenue", "turnover", "billed", "did", "doing", "performance"):
+        if outlet in NO_SALES:
+            return answer_no_sales_here(con, outlet, month)
         return answer_sales(con, month, outlet, channel)
 
     # ---- nothing matched
