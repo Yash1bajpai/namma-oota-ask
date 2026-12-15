@@ -12,7 +12,7 @@ answer is built when the question is asked, from the same sheet they supplied.
 
 ```bash
 python3 src/ingest.py        # load data/*.csv into db/namma.db (about 1 second)
-python3 tests/test_reconcile.py   # 17 checks against their own Summary tab
+python3 tests/test_reconcile.py   # 18 checks against their own Summary tab
 python3 src/web.py           # web chat on http://localhost:8000
 python3 src/cli.py "which outlet did best last month"
 ```
@@ -33,6 +33,13 @@ Telegram, same engine:
 export TELEGRAM_BOT_TOKEN='...'    # from @BotFather; never stored in this repo
 python3 src/telegram_bot.py
 ```
+
+It polls, so it needs no public URL - just a process that stays up. Two things worth
+knowing: Telegram rejects any message over 4,096 characters, so a long answer (the full
+vendor list is over 4,000) is split across messages with the table's tags kept balanced;
+and Telegram holds undelivered updates for up to 24 hours, so a question asked while the
+process is asleep is answered late rather than lost. Both are covered in
+`tests/test_telegram.py`.
 
 The bot and the web chat are Python 3.10+ standard library only. The Telegram adapter
 needs `requests`, and the demo recorder needs `websocket-client`; nothing else. No API
@@ -97,7 +104,7 @@ Those three numbers are different on purpose, and the answer explains why instea
 picking one silently. Our sales are daily; their settlements are weekly runs that
 straddle month ends; the money lands a few days after the settlement date.
 
-## The answer key: 17 checks, all passing
+## The answer key: 18 checks, all passing
 
 `python3 tests/test_reconcile.py` compares the recomputed books against the client's
 own Summary tab, calling the bot's own metric functions. Current output: 17 checks,
@@ -226,7 +233,7 @@ src/cli.py          ask one question from the shell
 Dockerfile          image build, database built at build time
 Procfile            web: python3 src/ingest.py && python3 src/web.py
 render.yaml         the same thing for Render
-tests/              17 reconciliation, 2 working-query, 7 routing checks
+tests/              18 reconciliation, 2 working-query, 7 routing, 4 Telegram checks
 data/               their tabs, unedited
 ```
 
