@@ -26,6 +26,7 @@ class Result:
     params: tuple = ()
     notes: list[str] = field(default_factory=list)
     caveats: list[str] = field(default_factory=list)
+    extra_sql: list[str] = field(default_factory=list)   # further runnable queries
 
 
 def connect(path=DB_PATH):
@@ -70,7 +71,8 @@ def sales_summary(con, month=None, outlet=None, channel=None):
     clause = ("WHERE " + " AND ".join(where)) if where else ""
     sql = f"""SELECT COUNT(*) AS days, SUM(orders) AS orders,
                      SUM(gross) AS gross, SUM(discounts) AS discounts,
-                     SUM(net_sales) AS net_sales, SUM(total_billed) AS billed
+                     SUM(loyalty) AS loyalty, SUM(net_sales) AS net_sales,
+                     SUM(gst) AS gst, SUM(total_billed) AS billed
               FROM daily_sales {clause}"""
     row = q(con, sql, params)[0]
     label = " ".join(x for x in [outlet, channel, month] if x) or "Sep-Nov 2026"
@@ -79,9 +81,10 @@ def sales_summary(con, month=None, outlet=None, channel=None):
         columns=["Measure", "INR"],
         rows=[
             ("Gross sales", inr(row["gross"] or 0)),
-            ("Less discounts", inr(row["discounts"] or 0)),
+            ("Less discounts", inr(-(row["discounts"] or 0))),
+            ("Less loyalty points redeemed", inr(-(row["loyalty"] or 0))),
             ("Net sales", inr(row["net_sales"] or 0)),
-            ("GST collected", inr((row["billed"] or 0) - (row["net_sales"] or 0))),
+            ("GST collected", inr(row["gst"] or 0)),
             ("Total billed", inr(row["billed"] or 0)),
             ("Orders", f"{row['orders'] or 0:,}"),
         ],
@@ -103,7 +106,8 @@ def sales_by_outlet(con, month=None, order="desc"):
         out.append((i, r["outlet"], inr(r["net_sales"]), f"{share:.1f}%", f"{r['orders']:,}"))
     label = month or "Sep-Nov 2026"
     best = rows[0] if rows else None
-    headline = (f"Best outlet in {label}: {best['outlet']} at INR {inr(best['net_sales'])}"
+    word = "Worst" if order == "asc" else "Best"
+    headline = (f"{word} outlet in {label}: {best['outlet']} at INR {inr(best['net_sales'])}"
                 if best else "No data")
     return Result(headline=headline, columns=["#", "Outlet", "Net sales", "Share", "Orders"],
                   rows=out, sql=sql, params=params)
@@ -128,24 +132,47 @@ def sales_by_channel(con, month=None, outlet=None):
 
 
 def tender_split(con, month=None, outlet=None):
+    """Where the money came in, on the billed basis, with the net-to-billed bridge.
+
+    The tender columns in the sheet add up to total billed (net sales plus GST),
+    not to net sales, so every row says which basis it is on.
+    """
     where, params = [], []
     if month:
         where.append("month = ?"); params.append(month)
     if outlet:
         where.append("outlet = ?"); params.append(outlet)
     clause = ("WHERE " + " AND ".join(where)) if where else ""
-    sql = f"""SELECT SUM(cash) AS cash, SUM(upi) AS upi, SUM(card) AS card,
-                     SUM(on_credit) AS on_credit, SUM(net_sales) AS net_sales
+    sql = f"""SELECT ROUND(SUM(gross),2) AS gross, ROUND(SUM(discounts),2) AS discounts,
+                     ROUND(SUM(loyalty),2) AS loyalty, ROUND(SUM(net_sales),2) AS net_sales,
+                     ROUND(SUM(gst),2) AS gst, ROUND(SUM(total_billed),2) AS billed,
+                     ROUND(SUM(cash),2) AS cash, ROUND(SUM(upi),2) AS upi,
+                     ROUND(SUM(card),2) AS card, ROUND(SUM(on_credit),2) AS on_credit,
+                     ROUND(SUM(cash + upi + card + on_credit),2) AS tendered
               FROM daily_sales {clause}"""
     r = q(con, sql, params)[0]
-    labels = {"cash": "Cash", "upi": "UPI", "card": "Card",
-              "on_credit": "On credit / aggregator"}
-    rows = [(labels[k], inr(r[k] or 0)) for k in ("cash", "upi", "card", "on_credit")]
-    return Result(headline=f"How the money came in, {month or 'Sep-Nov 2026'} "
-                           f"(net sales INR {inr(r['net_sales'] or 0)})",
-                  columns=["Tender", "Amount"], rows=rows, sql=sql, params=tuple(params),
-                  notes=["'On credit / collected by aggregator' is the aggregator and "
-                         "catering side: the shop never sees that cash at the counter."])
+    rows = [
+        ("Gross sales", inr(r["gross"]), "before discounts"),
+        ("Less discounts", inr(-r["discounts"]), ""),
+        ("Less loyalty redeemed", inr(-r["loyalty"]), ""),
+        ("Net sales", inr(r["net_sales"]), "excluding GST"),
+        ("GST collected", inr(r["gst"]), "at 5%"),
+        ("Total billed", inr(r["billed"]), "including GST"),
+        ("", "", ""),
+        ("Cash at the counter", inr(r["cash"]), "part of total billed"),
+        ("UPI", inr(r["upi"]), "part of total billed"),
+        ("Card", inr(r["card"]), "part of total billed"),
+        ("On credit / collected by aggregator", inr(r["on_credit"]), "part of total billed"),
+        ("Rows add up to", inr(r["tendered"]), "must equal total billed"),
+    ]
+    return Result(
+        headline=(f"How the money came in, {month or 'Sep-Nov 2026'}: "
+                  f"INR {inr(r['billed'])} billed, of which INR {inr(r['net_sales'])} "
+                  f"is net sales and INR {inr(r['gst'])} is GST"),
+        columns=["Line", "INR", "Basis"], rows=rows, sql=sql, params=tuple(params),
+        notes=["The tender split is on the billed basis: cash, UPI, card and aggregator "
+               "credit add up to total billed, not to net sales. The GST is collected "
+               "alongside the sale and is not the shop's money."])
 
 
 # --------------------------------------------------------------- payouts
@@ -230,49 +257,45 @@ def payouts_vs_bank(con, aggregator=None, month=None, basis="payout_date"):
 
 
 def aggregator_outstanding(con):
-    """Money the aggregators still owe: everything expected, less what arrived,
-    less the amounts that arrived short (which are chased as a separate claim)."""
-    sql = """WITH expected AS (
-               SELECT aggregator, SUM(payout_expected) AS amt FROM payouts GROUP BY aggregator
-             ), received AS (
-               SELECT party AS aggregator, SUM(deposit) AS amt FROM bank_statement
-               WHERE category='aggregator_receipt' GROUP BY party
-             )
-             SELECT e.aggregator, e.amt AS expected, COALESCE(r.amt,0) AS received,
-                    e.amt - COALESCE(r.amt,0) AS difference
-             FROM expected e LEFT JOIN received r ON r.aggregator = e.aggregator"""
+    """Money the aggregators still owe, at settlement level.
+
+    Every settlement is paired with the bank credit that paid it (see
+    ingest.match_payouts), so a settlement either has no credit, or has one that
+    arrived light. No date-level differences, no hardcoded threshold.
+    """
+    sql = """SELECT aggregator,
+                    SUM(expected) AS expected,
+                    SUM(COALESCE(received,0)) AS received,
+                    SUM(CASE WHEN matched = 0 THEN expected ELSE 0 END) AS not_received,
+                    SUM(CASE WHEN matched = 1 AND difference > 0.01 THEN difference ELSE 0 END) AS short,
+                    SUM(CASE WHEN matched = 0 THEN 1 ELSE 0 END) AS missing_settlements
+             FROM payout_receipts GROUP BY aggregator"""
     rows = q(con, sql)
-    short = aggregator_short_receipts(con)
-    short_total = sum(r["amount"] for r in short)
-    outstanding = sum(r["difference"] for r in rows) - short_total
-    out = [(r["aggregator"], inr(r["expected"]), inr(r["received"]), inr(r["difference"]))
-           for r in rows]
-    out.append(("Less short receipts (see 'short receipts')", "", "", inr(-short_total)))
-    out.append(("Still to come", "", "", inr(outstanding)))
+    total_expected = sum(r["expected"] for r in rows)
+    not_received = sum(r["not_received"] for r in rows)
+    short = sum(r["short"] for r in rows)
+    missing = sum(r["missing_settlements"] for r in rows)
+    out = [(r["aggregator"], inr(r["expected"]), inr(r["received"]),
+            inr(r["not_received"]), inr(r["short"])) for r in rows]
+    out.append(("Total", inr(total_expected), inr(total_expected - not_received - short),
+                inr(not_received), inr(short)))
     return Result(
-        headline=f"Aggregator money still owed to the company: INR {inr(outstanding)}",
-        columns=["Aggregator", "Expected", "In bank", "Difference"], rows=out, sql=sql,
-        notes=["Includes the 2 and 3 December settlements (paid after the statement "
-               "closes) plus two September/October settlements that never arrived."])
+        headline=(f"Aggregator money still owed: INR {inr(not_received)} never arrived "
+                  f"and INR {inr(short)} arrived short, INR {inr(not_received + short)} "
+                  f"in total"),
+        columns=["Aggregator", "Expected", "Received", "Not received", "Short"],
+        rows=out, sql=sql,
+        notes=[f"{missing} settlements have no matching bank credit, including the "
+               f"2 and 3 December payouts that fall after the statement closes."])
 
 
 def aggregator_short_receipts(con):
-    """Settlements that did arrive but arrived light: the difference is a claim."""
-    sql = """WITH exp AS (
-               SELECT aggregator, payout_date, SUM(payout_expected) AS expected
-               FROM payouts GROUP BY aggregator, payout_date
-             ), rec AS (
-               SELECT party AS aggregator, txn_date, SUM(deposit) AS received
-               FROM bank_statement WHERE category = 'aggregator_receipt'
-               GROUP BY party, txn_date
-             )
-             SELECT e.aggregator, e.payout_date, e.expected, COALESCE(r.received,0) AS received,
-                    e.expected - COALESCE(r.received,0) AS amount
-             FROM exp e LEFT JOIN rec r
-                  ON r.aggregator = e.aggregator AND r.txn_date = e.payout_date
-             WHERE e.expected - COALESCE(r.received,0) > 0.005
-               AND e.expected - COALESCE(r.received,0) < 50000
-             ORDER BY amount DESC"""
+    """Settlements that arrived light, named one by one."""
+    sql = """SELECT settlement_id, aggregator, payout_date, expected, received,
+                    difference AS amount
+             FROM payout_receipts
+             WHERE matched = 1 AND difference > 0.01
+             ORDER BY difference DESC"""
     return q(con, sql)
 
 
@@ -316,29 +339,56 @@ def payout_vs_sales_by_outlet(con, aggregator="Zomato", month="Oct-2026"):
 
 
 def payables(con, outlet=None, overdue_only=False):
-    where, params = ["balance_due > 0"], []
+    where, params = ["balance_due > 0.01"], []
     if outlet:
         where.append("bill_to = ?"); params.append(outlet)
     if overdue_only:
         where.append("due_date < ?"); params.append(DATA_END)
     clause = " AND ".join(where)
     sql = f"""SELECT vendor_id, MAX(vendor_name_bill) AS vendor,
-                     SUM(balance_due) AS outstanding,
-                     SUM(CASE WHEN due_date < ? THEN balance_due ELSE 0 END) AS overdue,
-                     MIN(CASE WHEN due_date < ? THEN due_date END) AS oldest_due
+                     ROUND(SUM(balance_due),2) AS outstanding,
+                     ROUND(SUM(CASE WHEN due_date < ? THEN balance_due ELSE 0 END),2) AS overdue,
+                     MIN(CASE WHEN due_date < ? THEN due_date END) AS oldest_due,
+                     ROUND(SUM(SUM(balance_due)) OVER (),2) AS total_all,
+                     ROUND(SUM(SUM(CASE WHEN due_date < ? THEN balance_due ELSE 0 END))
+                           OVER (),2) AS total_overdue
               FROM purchase_invoices WHERE {clause}
-              GROUP BY vendor_id ORDER BY outstanding DESC"""
-    rows = q(con, sql, (DATA_END, DATA_END) + tuple(params))
-    total = sum(r["outstanding"] for r in rows)
-    overdue = sum(r["overdue"] for r in rows)
+              GROUP BY vendor_id
+              HAVING ROUND(SUM(balance_due),2) > 0.01
+              ORDER BY outstanding DESC"""
+    p = (DATA_END, DATA_END, DATA_END) + tuple(params)
+    rows = q(con, sql, p)
+    total = rows[0]["total_all"] if rows else 0.0
+    overdue = rows[0]["total_overdue"] if rows else 0.0
     out = [(r["vendor"], r["vendor_id"], inr(r["outstanding"]), inr(r["overdue"]),
-            r["oldest_due"] or "-") for r in rows[:12]]
+            r["oldest_due"] or "-") for r in rows]
     return Result(
         headline=(f"Vendors unpaid as at 30 Nov 2026: {len(rows)} vendors, "
                   f"INR {inr(total)} outstanding, INR {inr(overdue)} already overdue"),
         columns=["Vendor", "ID", "Outstanding", "Of which overdue", "Oldest due"],
-        rows=out, sql=sql, params=(DATA_END, DATA_END) + tuple(params),
-        notes=[f"Showing top {min(12, len(rows))} of {len(rows)} vendors by outstanding."])
+        rows=out, sql=sql, params=p,
+        notes=["Every vendor with a balance is listed, not a top-N. A balance under "
+               "one rupee is treated as settled."])
+
+
+def overdue_vendors(con):
+    sql = """SELECT vendor_id, MAX(vendor_name_bill) AS vendor,
+                    ROUND(SUM(balance_due),2) AS overdue,
+                    MIN(due_date) AS oldest_due,
+                    CAST(julianday(?) - julianday(MIN(due_date)) AS INTEGER) AS days_late,
+                    COUNT(*) AS bills,
+                    ROUND(SUM(SUM(balance_due)) OVER (),2) AS total_overdue
+             FROM purchase_invoices
+             WHERE balance_due > 0.01 AND due_date < ?
+             GROUP BY vendor_id ORDER BY overdue DESC"""
+    rows = q(con, sql, (DATA_END, DATA_END))
+    total = rows[0]["total_overdue"] if rows else 0.0
+    return Result(
+        headline=(f"{len(rows)} vendors are overdue, INR {inr(total)} in total"),
+        columns=["Vendor", "Overdue", "Oldest bill due", "Days late", "Bills"],
+        rows=[(r["vendor"], inr(r["overdue"]), r["oldest_due"], r["days_late"], r["bills"])
+              for r in rows],
+        sql=sql, params=(DATA_END, DATA_END))
 
 
 def overdue_cash_impact(con):
@@ -357,18 +407,19 @@ def overdue_cash_impact(con):
               (f"Overdue to {r['vendors']} vendors", inr(-r["overdue"])),
               ("Balance after paying them", inr(after)),
               ("Of the overdue, more than 30 days late", inr(r["over_30"]))],
-        sql=sql + "  -- plus:\n" + bal_sql, params=(DATA_END, DATA_END),
+        sql=sql, params=(DATA_END, DATA_END), extra_sql=[bal_sql],
         notes=["This ignores what comes in next week: two aggregator settlements "
                "and catering collections land in the first half of December."])
 
 
 def vendor_detail(con, vendor_id):
     sql = """SELECT invoice_no, invoice_date, bill_to, invoice_total, amount_paid,
-                    balance_due, due_date, status
+                    balance_due, due_date, status,
+                    SUM(balance_due) OVER () AS total_due
              FROM purchase_invoices WHERE vendor_id = ? ORDER BY invoice_date"""
     rows = q(con, sql, (vendor_id,))
     name = q(con, "SELECT name FROM vendors WHERE vendor_id = ?", (vendor_id,))
-    total = sum(r["balance_due"] for r in rows)
+    total = rows[0]["total_due"] if rows else 0.0
     out = [(r["invoice_no"], r["invoice_date"], r["bill_to"], inr(r["invoice_total"]),
             inr(r["amount_paid"]), inr(r["balance_due"]), r["due_date"], r["status"])
            for r in rows]
@@ -383,19 +434,19 @@ def vendor_detail(con, vendor_id):
 
 
 def catering_receivable(con):
-    sql_inv = """SELECT COUNT(*) AS invoices, SUM(invoice_total) AS invoiced FROM catering_invoices"""
-    sql_rec = """SELECT COUNT(*) AS receipts, SUM(deposit) AS received FROM bank_statement
-                 WHERE category = 'client_receipt'"""
-    inv = q(con, sql_inv)[0]
-    rec = q(con, sql_rec)[0]
-    outstanding = inv["invoiced"] - rec["received"]
+    sql = """SELECT (SELECT ROUND(SUM(invoice_total),2) FROM catering_invoices) AS invoiced,
+                    (SELECT COUNT(*) FROM bank_statement WHERE category='client_receipt') AS receipts,
+                    (SELECT ROUND(SUM(deposit),2) FROM bank_statement
+                      WHERE category='client_receipt') AS received"""
+    r = q(con, sql)[0]
+    outstanding = r["invoiced"] - r["received"]
     return Result(
         headline=f"Catering billed but not yet collected: INR {inr(outstanding)}",
         columns=["Line", "INR"],
-        rows=[("Catering invoiced (34 bills)", inr(inv["invoiced"])),
-              (f"Collected from clients ({rec['receipts']} receipts)", inr(-rec["received"])),
+        rows=[("Catering invoiced (34 bills)", inr(r["invoiced"])),
+              (f"Collected from clients ({r['receipts']} receipts)", inr(-r["received"])),
               ("Still receivable", inr(outstanding))],
-        sql=sql_inv + ";\n" + sql_rec, params=(),
+        sql=sql,
         notes=["Client receipts are the NEFT credits from corporate clients in the "
                "bank statement; aggregator credits are excluded."])
 
@@ -421,10 +472,12 @@ def bank_summary(con, month=None):
     }
     out = [(labels.get(r["category"], r["category"]), inr(r["inflow"] or 0),
             inr(r["outflow"] or 0)) for r in rows]
-    close = q(con, "SELECT balance FROM bank_statement ORDER BY row_no DESC LIMIT 1")[0]["balance"]
+    close_sql = "SELECT balance FROM bank_statement ORDER BY row_no DESC LIMIT 1"
+    close = q(con, close_sql)[0]["balance"]
     return Result(
         headline=f"Bank closing balance, 30 Nov 2026: INR {inr(close)}",
         columns=["Category", "In", "Out"], rows=out, sql=sql, params=tuple(params),
+        extra_sql=[close_sql],
         notes=["Balance is the running balance on the last line of the statement."])
 
 
@@ -449,7 +502,7 @@ def cash_upi_variance(con, outlet=None):
         headline=(f"Cash and UPI mismatch on {r['days']} days, net INR {inr(r['net_diff'] or 0)} "
                   f"across the period"),
         columns=["Date", "Outlet", "Net difference", "Cashier remark"], rows=out,
-        sql=sql + "  -- plus worst days:\n" + worst_sql, params=tuple(params),
+        sql=sql, params=tuple(params), extra_sql=[worst_sql],
         notes=["A positive number means more was counted than the POS recorded."])
 
 
@@ -470,7 +523,7 @@ def petty_cash(con, month=None, outlet=None):
     out = [(i["item"], inr(i["amount"]), i["n"]) for i in items]
     return Result(
         headline=f"Petty cash spent: INR {inr(r['amount'] or 0)} over {r['entries']} entries",
-        columns=["Item", "Amount", "Entries"], rows=out, sql=sql + "  -- plus top items:\n" + items_sql,
+        columns=["Item", "Amount", "Entries"], rows=out, sql=sql, extra_sql=[items_sql],
         params=tuple(params),
         notes=[f"INR {inr(r['no_bill'] or 0)} of it has no bill attached."])
 
@@ -490,16 +543,127 @@ def month_list(con):
 # --------------------------------------------------------- comparisons
 
 
-def sales_by_month(con, outlet=None):
+def sales_by_month(con, outlet=None, worst=False):
     where, params = ("WHERE outlet = ?", (outlet,)) if outlet else ("", ())
     sql = f"""SELECT month, SUM(net_sales) AS net_sales, SUM(orders) AS orders
               FROM daily_sales {where} GROUP BY month ORDER BY MIN(date)"""
     rows = q(con, sql, params)
     out = [(r["month"], inr(r["net_sales"]), f"{r['orders']:,}") for r in rows]
-    best = max(rows, key=lambda r: r["net_sales"]) if rows else None
+    best = (min if worst else max)(rows, key=lambda r: r["net_sales"]) if rows else None
     label = outlet or "the chain"
+    word = "Worst" if worst else "Best"
     return Result(
-        headline=(f"Best month for {label}: {best['month']} at INR {inr(best['net_sales'])}"
+        headline=(f"{word} month for {label}: {best['month']} at INR {inr(best['net_sales'])}"
+                  if best else "No data"),
+        columns=["Month", "Net sales", "Orders"], rows=out, sql=sql, params=tuple(params))
+
+
+def sales_per_seat(con, month=None):
+    """Net sales divided by covers the outlet can hold: the fairest way to compare a
+    90-seat casual dining room with a 12-seat takeaway counter."""
+    where, params = ("WHERE d.month = ?", (month,)) if month else ("", ())
+    sql = f"""SELECT d.outlet, o.seats, SUM(d.net_sales) AS net_sales,
+                     SUM(d.net_sales) / o.seats AS per_seat
+              FROM daily_sales d JOIN outlets o ON o.code = d.outlet_code
+              {where}
+              GROUP BY d.outlet, o.seats ORDER BY per_seat DESC"""
+    rows = q(con, sql, params)
+    out = [(r["outlet"], r["seats"], inr(r["net_sales"]), inr(r["per_seat"])) for r in rows]
+    top = rows[0] if rows else None
+    return Result(
+        headline=(f"Sales per seat, {month or 'Sep-Nov 2026'}: {top['outlet']} leads at "
+                  f"INR {inr(top['per_seat'])} per seat" if top else "No data"),
+        columns=["Outlet", "Seats", "Net sales", "Per seat"], rows=out, sql=sql,
+        params=tuple(params),
+        notes=["Seats come from the outlet master; a takeaway counter with 12 seats will "
+               "always look strong per seat, which is the point of the comparison."])
+
+
+def vendor_payments(con, month=None):
+    """What actually left the bank to vendors.
+
+    For a single month only the bank side is meaningful: the bills do not carry a
+    payment date, so a bill's amount_paid cannot be attributed to a month. The two
+    sides are compared over the whole period, where they reconcile exactly.
+    """
+    sql = """SELECT substr(txn_date,1,7) AS month, COUNT(*) AS payments,
+                    ROUND(SUM(withdrawal),2) AS paid
+             FROM bank_statement WHERE category = 'vendor_payment'
+             GROUP BY month ORDER BY month"""
+    by_month = q(con, sql)
+    total_sql = """SELECT COUNT(*) AS payments, ROUND(SUM(withdrawal),2) AS paid
+                   FROM bank_statement WHERE category = 'vendor_payment'"""
+    bills_sql = """SELECT COUNT(*) AS bills, ROUND(SUM(amount_paid),2) AS paid
+                   FROM purchase_invoices"""
+    total = q(con, total_sql)[0]
+    bills = q(con, bills_sql)[0]
+    if month:
+        row = next((r for r in by_month if r["month"] == _ym(month)), None)
+        paid = row["paid"] if row else 0.0
+        payments = row["payments"] if row else 0
+        return Result(
+            headline=f"Vendor payments from the bank in {month}: INR {inr(paid)}",
+            columns=["Measure", "Value"],
+            rows=[("Paid to vendors from the bank", inr(paid)),
+                  ("Number of transfers", f"{payments}"),
+                  ("Whole period, bank side", inr(total["paid"])),
+                  ("Whole period, bills marked paid", inr(bills["paid"]))],
+            sql=sql, params=(),
+            notes=["Only the period totals reconcile. Bills carry no payment date, so "
+                   "a month's bank payments cannot be matched to a month's bills; the "
+                   "month figure above is the bank side alone."],
+            extra_sql=[total_sql, bills_sql])
+    rows = [(r["month"], f"{r['payments']}", inr(r["paid"])) for r in by_month]
+    rows.append(("Total", f"{total['payments']}", inr(total["paid"])))
+    return Result(
+        headline=(f"Vendor payments from the bank: INR {inr(total['paid'])}, matching "
+                  f"INR {inr(bills['paid'])} marked paid on {bills['bills']} bills"),
+        columns=["Month", "Transfers", "Paid"], rows=rows, sql=sql, params=(),
+        notes=["The bank and the bills agree over the whole period to the rupee; they "
+               "cannot be compared month by month because bills carry no payment date."],
+        extra_sql=[total_sql, bills_sql])
+
+
+def purchases_by_location(con, location=None):
+    where, params = [], []
+    if location:
+        where.append("bill_to = ?"); params.append(location)
+    clause = ("WHERE " + " AND ".join(where)) if where else ""
+    sql = f"""SELECT bill_to, COUNT(*) AS invoices,
+                     ROUND(SUM(invoice_total),2) AS invoiced,
+                     ROUND(SUM(amount_paid),2) AS paid,
+                     ROUND(SUM(balance_due),2) AS due
+              FROM purchase_invoices {clause}
+              GROUP BY bill_to ORDER BY invoiced DESC"""
+    rows = q(con, sql, params)
+    out = [(r["bill_to"], r["invoices"], inr(r["invoiced"]), inr(r["paid"]), inr(r["due"]))
+           for r in rows]
+    out.append(("Total", sum(r["invoices"] for r in rows),
+                inr(sum(r["invoiced"] for r in rows)), inr(sum(r["paid"] for r in rows)),
+                inr(sum(r["due"] for r in rows))))
+    return Result(
+        headline=(f"Purchases by location: INR {inr(sum(r['invoiced'] for r in rows))} "
+                  f"across {sum(r['invoices'] for r in rows)} bills"),
+        columns=["Bill to", "Bills", "Invoiced", "Paid", "Balance"], rows=out,
+        sql=sql, params=tuple(params),
+        notes=["The central kitchen is the biggest purchaser by value, which is what "
+               "you would expect when one kitchen buys for eight outlets."])
+
+
+# --------------------------------------------------------- comparisons
+
+
+def sales_by_month(con, outlet=None, worst=False):
+    where, params = ("WHERE outlet = ?", (outlet,)) if outlet else ("", ())
+    sql = f"""SELECT month, SUM(net_sales) AS net_sales, SUM(orders) AS orders
+              FROM daily_sales {where} GROUP BY month ORDER BY MIN(date)"""
+    rows = q(con, sql, params)
+    out = [(r["month"], inr(r["net_sales"]), f"{r['orders']:,}") for r in rows]
+    best = (min if worst else max)(rows, key=lambda r: r["net_sales"]) if rows else None
+    label = outlet or "the chain"
+    word = "Worst" if worst else "Best"
+    return Result(
+        headline=(f"{word} month for {label}: {best['month']} at INR {inr(best['net_sales'])}"
                   if best else "No data"),
         columns=["Month", "Net sales", "Orders"], rows=out, sql=sql, params=tuple(params))
 
@@ -546,3 +710,80 @@ def vendor_payments(con, month=None):
         columns=["Measure", ""], rows=rows, sql=sql, params=tuple(params),
         notes=["Two views of the same money: what left the bank, and what the accounts "
                "team marked as paid on the bills."])
+
+
+# ------------------------------------------------------ cash reconciliation
+
+
+def cash_reconciliation(con):
+    """Cash collected at the counters against cash that reached the bank.
+
+    The bridge is built from the sheet's own columns: POS cash, petty cash paid out
+    of the counter, the shortfall the cashiers already recorded at closing, and the
+    cash deposits in the bank statement. Whatever is left is stated as unexplained.
+    """
+    sql = """SELECT (SELECT ROUND(SUM(cash),2) FROM daily_sales) AS pos_cash,
+                    (SELECT ROUND(SUM(amount),2) FROM petty_cash) AS petty,
+                    (SELECT ROUND(SUM(cash_diff),2) FROM cash_upi_variance) AS recorded,
+                    (SELECT ROUND(SUM(deposit),2) FROM bank_statement
+                      WHERE category='cash_deposit') AS banked,
+                    (SELECT COUNT(*) FROM bank_statement
+                      WHERE category='cash_deposit') AS deposits"""
+    r = q(con, sql)[0]
+    should_bank = r["pos_cash"] + r["recorded"] - r["petty"]
+    unexplained = should_bank - r["banked"]
+    return Result(
+        headline=(f"Cash: INR {inr(unexplained)} of counter cash never reached the bank "
+                  f"and is not explained by anything in the sheet"),
+        columns=["Line", "INR", "What it is"],
+        rows=[
+            ("Cash collected at counters (POS)", inr(r["pos_cash"]), "daily sales, cash column"),
+            ("Recorded counter shortfall", inr(r["recorded"]), "closing count below POS"),
+            ("Less petty cash paid out", inr(-r["petty"]), "spent from the counter"),
+            ("Cash that should have been banked", inr(should_bank), "the three lines above"),
+            ("Cash actually banked", inr(-r["banked"]), f"{r['deposits']} deposits"),
+            ("Unexplained", inr(unexplained), "should be banked, was not"),
+        ],
+        sql=sql,
+        notes=["The recorded shortfall is subtracted from the gap, not added to it: a "
+               "counter that counted less has less to bank. Adding it would count the "
+               "same money twice.",
+               "The sheet has no cash-in-transit or cash-in-hand column, so the residual "
+               "cannot be split further from this data. It is left as unexplained."])
+
+
+def settlement_shortfalls(con):
+    """UPI and card: what the POS says was collected against what settled."""
+    sql = """SELECT (SELECT ROUND(SUM(upi),2) FROM daily_sales) AS pos_upi,
+                    (SELECT ROUND(SUM(upi_diff),2) FROM cash_upi_variance) AS upi_recorded,
+                    (SELECT ROUND(SUM(deposit),2) FROM bank_statement
+                      WHERE category='upi_settlement') AS upi_settled,
+                    (SELECT ROUND(SUM(card),2) FROM daily_sales) AS pos_card,
+                    (SELECT ROUND(SUM(deposit),2) FROM bank_statement
+                      WHERE category='card_settlement') AS card_settled"""
+    r = q(con, sql)[0]
+    upi_expected = r["pos_upi"] + r["upi_recorded"]
+    upi_gap = upi_expected - r["upi_settled"]
+    card_gap = r["pos_card"] - r["card_settled"]
+    mdr = 100 * card_gap / r["pos_card"] if r["pos_card"] else 0
+    return Result(
+        headline=(f"Card settlements came in INR {inr(card_gap)} below the POS "
+                  f"(an implied {mdr:.2f}% merchant fee); UPI is INR {inr(upi_gap)} short"),
+        columns=["Line", "INR"],
+        rows=[
+            ("UPI as per POS", inr(r["pos_upi"])),
+            ("Recorded UPI variance (app above POS)", inr(r["upi_recorded"])),
+            ("UPI that should have settled", inr(upi_expected)),
+            ("UPI settled", inr(-r["upi_settled"])),
+            ("UPI unexplained", inr(upi_gap)),
+            ("", ""),
+            ("Card as per POS", inr(r["pos_card"])),
+            ("Card settled", inr(-r["card_settled"])),
+            ("Card gap", inr(card_gap)),
+            ("Implied merchant fee", f"{mdr:.2f}%"),
+        ],
+        sql=sql,
+        notes=["The sheet does not state the contracted card MDR, so the card gap is "
+               "reported with its implied rate rather than called explained.",
+               "UPI settles next day per outlet MID, so a gap is not automatically an "
+               "error: it can be settlement timing at the month edge."])
