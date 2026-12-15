@@ -161,6 +161,19 @@ class AnswerKey(unittest.TestCase):
         bills = m.q(self.con, "SELECT SUM(amount_paid) AS v FROM purchase_invoices")[0]["v"]
         self.assertAlmostEqual(got, bills, delta=TOL)
 
+    def test_vendor_payments_by_month(self):
+        """The month view is bank-side only, and the answer has to say so."""
+        res = m.vendor_payments(self.con, "Oct-2026")
+        got = money(res.headline)[0]
+        bank = m.q(self.con, """SELECT SUM(withdrawal) AS v FROM bank_statement
+                                WHERE category='vendor_payment'
+                                  AND substr(txn_date,1,7) = '2026-10'""")[0]["v"]
+        self.assertAlmostEqual(got, bank, delta=TOL)
+        self.assertTrue(any("period totals reconcile" in n for n in res.notes),
+                        "the month answer must say that only the period reconciles")
+        self.assertNotAlmostEqual(got, money(m.vendor_payments(self.con).headline)[0],
+                                  delta=1, msg="the month figure must differ from the period")
+
     def test_cash_reconciliation(self):
         res = m.cash_reconciliation(self.con)
         pos = row_value(res, "Cash collected at counters (POS)")
