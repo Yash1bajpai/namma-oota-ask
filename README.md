@@ -17,6 +17,16 @@ python3 src/web.py           # web chat on http://localhost:8000
 python3 src/cli.py "which outlet did best last month"
 ```
 
+Live, one process, no build step. Any host that runs a Python app will do; on Render,
+`render.yaml` and the `Procfile` are already there:
+
+    python3 src/ingest.py && python3 src/web.py     # PORT comes from the environment
+    GET /health                                     # returns {"ok": true}
+
+Or with Docker:
+
+    docker build -t namma-oota-ask . && docker run -p 8000:8000 namma-oota-ask
+
 Telegram, same engine:
 
 ```bash
@@ -213,6 +223,9 @@ src/qa.py           question -> intent + filters -> metric -> answer
 src/web.py          web chat (stdlib http.server)
 src/telegram_bot.py Telegram adapter, token from the environment
 src/cli.py          ask one question from the shell
+Dockerfile          image build, database built at build time
+Procfile            web: python3 src/ingest.py && python3 src/web.py
+render.yaml         the same thing for Render
 tests/              17 reconciliation, 2 working-query, 7 routing checks
 data/               their tabs, unedited
 ```
