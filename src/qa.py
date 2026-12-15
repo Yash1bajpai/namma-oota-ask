@@ -183,14 +183,28 @@ def answer_sales_rank(con, month=None, worst=False):
 
 
 def answer_payout(con, aggregator=None, month=None):
-    """Payout, plus the "does it match our sales" half of their example question."""
+    """One date basis throughout: the month a settlement was paid in.
+
+    Their two sheets run on different clocks (daily sales, weekly settlement runs),
+    so mixing bases in one table produces a table that does not add up. This one
+    does: net order value less deductions equals payout expected, and expected less
+    banked equals still to arrive.
+    """
     t, sql, params = m._payout_totals(con, aggregator, month, "payout_date")
     agg_label = aggregator or "Swiggy and Zomato"
     when = month or "Sep-Nov 2026"
-    deductions = sum((t["commission"] or 0, t["gst_on_commission"] or 0, t["penalties"] or 0,
-                      t["ads"] or 0, t["tds"] or 0))
-    headline = (f"{agg_label} payout dated in {when}: INR {m.inr(t['expected'] or 0)} "
-                f"expected across {t['settlements']} settlements")
+    bank = 0.0
+    if month:
+        if aggregator:
+            bank = m.q(con, """SELECT COALESCE(SUM(deposit),0) AS v FROM bank_statement
+                               WHERE category='aggregator_receipt' AND party = ?
+                                 AND substr(txn_date,1,7) = ?""",
+                       (aggregator, m._ym(month)))[0]["v"] or 0.0
+        else:
+            bank = m.q(con, """SELECT COALESCE(SUM(deposit),0) AS v FROM bank_statement
+                               WHERE category='aggregator_receipt'
+                                 AND substr(txn_date,1,7) = ?""", (m._ym(month),))[0]["v"] or 0.0
+
     rows = [
         ("Net order value (what customers paid)", m.inr(t["net_order_value"] or 0)),
         ("Less commission", m.inr(-(t["commission"] or 0))),
@@ -199,43 +213,20 @@ def answer_payout(con, aggregator=None, month=None):
         ("Less ads / promotions", m.inr(-(t["ads"] or 0))),
         ("Less TDS 194-O", m.inr(-(t["tds"] or 0))),
         ("Payout expected", m.inr(t["expected"] or 0)),
+        (f"Credited to the bank in {when}", m.inr(bank)),
+        ("Still to arrive", m.inr((t["expected"] or 0) - bank)),
     ]
-    notes = [f"{t['settlements']} settlements, {t['orders'] or 0:,} orders."]
-
-    if aggregator and month:
-        ours = m.q(con, """SELECT SUM(net_sales) AS v FROM daily_sales
-                           WHERE channel = ? AND month = ?""", (aggregator, month))[0]["v"] or 0
-        weeks = m.q(con, """SELECT SUM(net_order_value) AS v FROM payouts
-                            WHERE aggregator = ? AND substr(period_to,1,7) = ?""",
-                    (aggregator, m._ym(month)))[0]["v"] or 0
-        bank = m.q(con, """SELECT SUM(deposit) AS v FROM bank_statement
-                           WHERE category='aggregator_receipt' AND party = ?
-                             AND substr(txn_date,1,7) = ?""",
-                   (aggregator, m._ym(month)))[0]["v"] or 0
-        rows = [
-            (f"Our {aggregator} sales in {month}, from the POS", m.inr(ours)),
-            (f"{aggregator} net order value, settlement weeks ending in {month}", m.inr(weeks)),
-            ("Difference between the two (week-vs-month timing)", m.inr(weeks - ours)),
-            ("Commission, GST, penalties, ads and TDS on those settlements",
-             m.inr(-deductions)),
-            ("Payout expected", m.inr(t["expected"] or 0)),
-            (f"Credited to the bank during {month}", m.inr(bank)),
-            ("Still to arrive", m.inr((t["expected"] or 0) - bank)),
-        ]
-        headline = (f"{aggregator} in {month}: INR {m.inr(t['expected'] or 0)} payable, "
-                    f"INR {m.inr(bank)} reached the bank, our own sales were "
-                    f"INR {m.inr(ours)}")
-        notes = [
-            "Two clocks: our sales are daily, their settlements are weekly runs that "
-            "straddle month ends, which is why their order value for October weeks is "
-            "not the same as our October sales.",
-            "Across the whole period the two sheets do agree: their net order value equals "
-            "our POS sales to the rupee once you stop at 29 Nov, because their last "
-            "settlement week ends there and 30 Nov is not settled yet.",
-            "Ask 'show working' to see the query.",
-        ]
-    return Answer(headline, ["Measure", "INR"], rows,
-                  m.Result(headline=headline, columns=["Measure", "INR"], rows=rows,
+    headline = (f"{agg_label}, settlements paid in {when}: INR {m.inr(t['expected'] or 0)} "
+                f"expected, INR {m.inr(bank)} reached the bank")
+    notes = [
+        f"{t['settlements']} settlements, {t['orders'] or 0:,} orders. Every line in "
+        f"this table is on the same basis: the month the settlement was paid in.",
+        "Does it match our sales? That needs the other clock. Our sales are daily; ask "
+        "\"compare Zomato payouts to sales for each outlet\" for the month-by-month "
+        "view, where our POS sales sit beside their net order value.",
+    ]
+    return Answer(headline, ["Line", "INR"], rows,
+                  m.Result(headline=headline, columns=["Line", "INR"], rows=rows,
                            sql=sql, params=params, notes=notes),
                   "payout", {"aggregator": aggregator, "month": month})
 
@@ -246,10 +237,10 @@ def answer_payout_vs_sales(con, aggregator="Zomato", month="Oct-2026"):
                   {"aggregator": aggregator, "month": month})
 
 
-def answer_month_compare(con, outlet=None):
-    res = m.sales_by_month(con, outlet)
+def answer_month_compare(con, outlet=None, worst=False):
+    res = m.sales_by_month(con, outlet, worst=worst)
     return Answer(res.headline, res.columns, res.rows, res, "month_compare",
-                  {"outlet": outlet})
+                  {"outlet": outlet, "worst": worst})
 
 
 def answer_per_seat(con, month=None):
@@ -261,6 +252,27 @@ def answer_vendor_payments(con, month=None):
     res = m.vendor_payments(con, month)
     return Answer(res.headline, res.columns, res.rows, res, "vendor_payments",
                   {"month": month})
+
+
+def answer_overdue_list(con):
+    res = m.overdue_vendors(con)
+    return Answer(res.headline, res.columns, res.rows, res, "overdue_list", {})
+
+
+def answer_cash_recon(con):
+    res = m.cash_reconciliation(con)
+    return Answer(res.headline, res.columns, res.rows, res, "cash_recon", {})
+
+
+def answer_settlement_shortfalls(con):
+    res = m.settlement_shortfalls(con)
+    return Answer(res.headline, res.columns, res.rows, res, "settlements", {})
+
+
+def answer_purchases(con, location=None):
+    res = m.purchases_by_location(con, location)
+    return Answer(res.headline, res.columns, res.rows, res, "purchases",
+                  {"outlet": location})
 
 
 def answer_payables(con, outlet=None, vendor=None):
@@ -330,7 +342,8 @@ def _route(con, question, session=None, last_answer=None):
         return answer_help()
     if has(t, "help", "what can you do", "what can i ask"):
         return answer_help()
-    if has(t, "why", "working", "source", "sql", "query", "how do you know", "show the numbers"):
+    if has(t, "working", "source", "sql", "query", "how do you know", "show the numbers",
+           "show me the query"):
         return answer_working(session, last_answer)
 
     month = find_month(t)
@@ -361,7 +374,9 @@ def _route(con, question, session=None, last_answer=None):
     # ---- a forecast is not in the data, and pretending otherwise is the one
     #      thing that would make every other answer untrustworthy
     if has(t, "will", "forecast", "predict", "expect", "next month", "next quarter",
-           "next year", "should we", "budget for"):
+           "next year", "should we", "budget for") and not has(
+            t, "if we pay", "if we settle", "if i pay", "after paying", "what happens if",
+            "if we clear", "pay them"):
         return _forecast_refusal()
 
     # ---- data quality
@@ -369,10 +384,24 @@ def _route(con, question, session=None, last_answer=None):
            "missing", "duplicate"):
         return answer_quality(con)
 
+    # ---- cash collected against cash banked
+    if has(t, "cash") and has(t, "banked", "deposit", "deposits", "reconcil",
+                                   "reconciliation", "never reached") and not has(t, "petty"):
+        return answer_cash_recon(con)
+
+    # ---- card and UPI settlement gaps
+    if has(t, "card", "upi") and has(t, "settle", "settled", "settlement", "mdr", "fee",
+                                      "short", "shortfall"):
+        return answer_settlement_shortfalls(con)
+
+    # ---- purchases by location
+    if has(t, "purchase", "purchases", "bought", "procurement") and not has(t, "petty"):
+        return answer_purchases(con, outlet)
+
     # ---- what we actually paid vendors, as opposed to what we still owe
     if has(t, "vendor", "vendors", "suppliers") and has(
             t, "paid", "pay", "payments", "paid out", "spent"):
-        if has(t, "overdue", "this week", "cash") and has(t, "overdue", "this week"):
+        if has(t, "overdue") and has(t, "cash", "this week", "pay them", "afford"):
             return answer_overdue_cash(con)
         if has(t, "owe", "unpaid", "outstanding", "pending", "overdue", "haven", "havent",
                "not paid", "yet to pay", "due"):
@@ -382,11 +411,17 @@ def _route(con, question, session=None, last_answer=None):
     # ---- payables
     if has(t, "owe", "owes", "owed", "payable", "payables", "unpaid", "outstanding",
            "haven t paid", "havent paid", "not paid", "pending"):
-        if has(t, "overdue", "late", "this week", "cash"):
+        if has(t, "overdue") and has(t, "cash", "this week", "pay them", "afford"):
             return answer_overdue_cash(con)
         return answer_payables(con, outlet, vendor)
-    if has(t, "overdue", "past due") and has(t, "vendor", "vendors", "pay", "paying"):
+    if has(t, "overdue", "past due") and has(t, "cash", "this week", "pay them", "afford"):
         return answer_overdue_cash(con)
+
+    # ---- who is overdue, named
+    if has(t, "overdue") and has(t, "vendor", "vendors", "who", "which"):
+        if has(t, "cash", "this week", "pay them"):
+            return answer_overdue_cash(con)
+        return answer_overdue_list(con)
 
     # ---- aggregator comparison (their bonus question)
     if aggregator and has(t, "compare", "gap", "each outlet", "per outlet", "outlet"):
@@ -405,7 +440,7 @@ def _route(con, question, session=None, last_answer=None):
     # ---- best month
     if has(t, "month", "months") and not has(t, "outlet", "outlets", "store", "branch") \
             and has(t, "best", "worst", "compare", "trend", "which", "each", "every"):
-        return answer_month_compare(con, outlet)
+        return answer_month_compare(con, outlet, worst=has(t, "worst", "lowest", "bottom"))
 
     # ---- sales per seat
     if has(t, "seat", "seats", "per seat", "covers", "capacity"):
@@ -475,8 +510,16 @@ def _rerun(con, intent, params):
         return answer_variance(con, params.get("outlet"))
     if intent == "petty":
         return answer_petty(con, params.get("month"), params.get("outlet"))
+    if intent == "overdue_list":
+        return answer_overdue_list(con)
+    if intent == "cash_recon":
+        return answer_cash_recon(con)
+    if intent == "settlements":
+        return answer_settlement_shortfalls(con)
+    if intent == "purchases":
+        return answer_purchases(con, params.get("outlet"))
     if intent == "month_compare":
-        return answer_month_compare(con, params.get("outlet"))
+        return answer_month_compare(con, params.get("outlet"), worst=params.get("worst", False))
     if intent == "per_seat":
         return answer_per_seat(con, params.get("month"))
     if intent == "vendor_payments":
