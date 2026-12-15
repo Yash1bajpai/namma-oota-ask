@@ -11,8 +11,10 @@ answer is built when the question is asked, from the same sheet they supplied.
 ## Live
 
 https://namma-oota-ask.onrender.com - free Render web service, Singapore region, built
-from this repo. Ask it the three questions from the brief. It sleeps after 15 minutes
-idle, so the first request after a quiet spell takes a few seconds longer.
+from this repo. Ask it the three questions from the brief.
+
+The first load can take up to a minute while the free instance wakes, and it is instant
+after that. That is the free tier sleeping when idle, not a fault.
 
 ## Try it
 
