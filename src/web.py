@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import metrics as m  # noqa: E402
 import qa  # noqa: E402
+import telegram_webhook  # noqa: E402
 
 SESSIONS: dict[str, qa.Session] = {}
 LAST: dict[str, qa.Answer] = {}
@@ -196,6 +197,11 @@ class Handler(BaseHTTPRequestHandler):
         self._send(404, json.dumps({"error": "not found"}))
 
     def do_POST(self):
+        if self.path.split("?", 1)[0].startswith(telegram_webhook.PREFIX):
+            length = int(self.headers.get("content-length", 0))
+            raw = self.rfile.read(length)
+            status, payload = telegram_webhook.handle_request(self.path, self.headers, raw)
+            return self._send(status, json.dumps(payload))
         if self.path != "/ask":
             return self._send(404, json.dumps({"error": "not found"}))
         length = int(self.headers.get("content-length", 0))
