@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+db/namma.db
+demo/frames/
+demo/list.txt
+demo/demo.mp4
+.env
