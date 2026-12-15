@@ -1,4 +1,19 @@
-# The demo recording
+# The demo recordings
+
+There are two, same six questions, same answers.
+
+`demo-live.mp4` is recorded against the deployed site,
+https://namma-oota-ask.onrender.com, so what you see is the live build. It was captured
+by driving the deployed page in a browser and screenshotting each answer; the page's own
+rendered text was saved alongside and then checked against the engine, six for six, so
+no figure on screen is there without the code producing it. This is the one to watch.
+
+`demo.mp4` is the same run against localhost, kept because it is the one `record.py` and
+`verify.py` produce reproducibly on any machine.
+
+---
+
+# The local recording
 
 `demo.mp4` is a recording of the web chat answering six questions in a row, in the
 order below. It is produced by `record.py`, which drives the real app in headless
