@@ -93,12 +93,18 @@ def main():
             (FRAMES / name).write_bytes(base64.b64decode(data))
             print("frame", name)
 
+        captured = []
         shot("00-start.png")
         for i, q in enumerate(QUESTIONS, start=1):
             cdp.js(f"ask({json.dumps(q)})")
             time.sleep(3.0 if i == 1 else 2.0)
             slug = re.sub(r"[^a-z0-9]+", "_", q.lower())[:32].strip("_")
             shot(f"{i:02d}-{slug}.png")
+            # keep what the page actually rendered, so it can be checked against the engine
+            dom = cdp.js("document.getElementById('log').lastElementChild.innerText")
+            captured.append({"question": q,
+                             "dom_text": (dom.get("result") or {}).get("value", "")})
+        (FRAMES / "answers.json").write_text(json.dumps(captured, indent=2))
         cdp.js("window.scrollTo(0, document.body.scrollHeight)")
         time.sleep(0.8)
         shot(f"{len(QUESTIONS)+1:02d}-end.png")
