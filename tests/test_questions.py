@@ -94,6 +94,9 @@ class Routing(unittest.TestCase):
             "sales per seat": "per_seat",
             "how much did we pay vendors in October": "vendor_payments",
             "which vendors haven't we paid": "payables",
+            "how much did we pay Malnad in October": "vendor_detail",
+            "central kitchen sales in October": "no_sales_here",
+            "catering outstanding": "catering",
         }
         for question, intent in cases.items():
             self.assertEqual(self.ask(question).intent, intent, question)
