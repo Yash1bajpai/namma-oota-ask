@@ -12,7 +12,7 @@ answer is built when the question is asked, from the same sheet they supplied.
 
 ```bash
 python3 src/ingest.py        # load data/*.csv into db/namma.db (about 1 second)
-python3 tests/test_reconcile.py   # 13 checks against their own Summary tab
+python3 tests/test_reconcile.py   # 17 checks against their own Summary tab
 python3 src/web.py           # web chat on http://localhost:8000
 python3 src/cli.py "which outlet did best last month"
 ```
@@ -24,7 +24,9 @@ export TELEGRAM_BOT_TOKEN='...'    # from @BotFather; never stored in this repo
 python3 src/telegram_bot.py
 ```
 
-Python 3.10+, standard library only. No API keys, no model calls at answer time.
+The bot and the web chat are Python 3.10+ standard library only. The Telegram adapter
+needs `requests`, and the demo recorder needs `websocket-client`; nothing else. No API
+keys, and no model call at answer time.
 
 ## The data
 
@@ -55,14 +57,19 @@ question -> intent + filters -> one SQL query -> rows -> formatted answer
 
 Three things make that checkable:
 
-1. **`src/metrics.py` is the only place arithmetic happens.** Every metric is a single
-   SQL statement over the loaded tables. No pandas, no Python sums, nothing that could
-   drift from the query shown.
-2. **Every answer carries its query.** Type `show working` after any answer and the bot
-   prints the SQL, the parameters and the row count. Paste it into any SQLite client
-   against `db/namma.db` and you get the same number.
+1. **`src/metrics.py` is where every number is produced.** Each metric is one SQL
+   statement over the loaded tables, and it returns that statement with the result.
+   Where a headline total is a sum of rows, the sum is computed by the query itself
+   (a window function), not in Python afterwards.
+2. **Every answer that contains a figure carries the query behind it.** Type
+   `show working` and the bot prints the SQL, its parameters and the row count; paste it
+   into any SQLite client against `db/namma.db` and you get the same number.
+   `tests/test_working.py` runs every metric's own query and fails if the headline
+   figure is not in what that query returns, which is what stops a hand-written number
+   drifting away from its data.
 3. **Their Summary tab is the referee.** `tests/test_reconcile.py` recomputes their own
-   summary from the raw tabs and fails if anything differs by more than one paisa.
+   summary by calling the bot's metric functions, not by writing its own queries, and
+   fails if anything differs by more than one paisa.
 
 Worked example - "how much did Zomato pay us in October":
 
@@ -80,34 +87,46 @@ Those three numbers are different on purpose, and the answer explains why instea
 picking one silently. Our sales are daily; their settlements are weekly runs that
 straddle month ends; the money lands a few days after the settlement date.
 
-## The answer key: 13 checks, all passing
+## The answer key: 17 checks, all passing
 
 `python3 tests/test_reconcile.py` compares the recomputed books against the client's
-own Summary tab. Current output:
+own Summary tab, calling the bot's own metric functions. Current output: 17 checks,
+all passing.
 
 | check | result |
 |---|---|
-| Net sales by outlet x month (8 outlets x 3 months + total) | exact |
-| Net sales by channel x month (5 channels + total) | exact |
-| Purchases by location (invoices, total, paid, balance - 10 locations) | exact |
+| Net sales, 8 outlets x 3 months | exact |
+| Net sales total by month | exact |
+| Net sales, 5 channels x 3 months | exact |
+| Sales bridge: gross less discounts less loyalty = net | exact |
+| Purchases by location: bills, invoiced, paid, balance (10 locations) | exact |
+| Purchases total | exact |
 | Vendor payables outstanding | 42,11,215.50 |
 | Catering receivable | 14,20,172.60 |
 | Aggregator payouts not yet received | 11,18,173.11 |
 | Aggregator short receipts | 15,710.00 |
+| Every settlement has exactly one bank match | 208 of 208 |
 | Bank closing balance | 1,91,65,031.95 |
+| Vendor payments out of the bank vs bills marked paid | exact (65,81,937.80) |
+| Cash reconciliation: collected, petty, recorded shortfall, banked, residual | 1,65,295.00 unexplained, and the bridge adds up |
+| UPI and card settlement shortfalls | bridge adds up; card gap implies 2.72% |
 | Bank statement running balance, every one of 2,087 lines | consistent |
 | Aggregator net order value vs our own POS sales | exact, to the rupee |
-| Vendor payments out of the bank vs bills marked paid | exact (65,81,937.80) |
+
+`python3 tests/test_working.py` adds a check on every metric: the figure in the answer
+must appear in what that metric's own query returns.
 
 Two of those had to be worked out rather than read off a column, and both then tied out
 to the paisa, which is the real evidence the reading is right:
 
-- **Payouts not yet received** = total expected payouts - aggregator credits in the bank
-  - short receipts = 1,28,83,046.04 - 1,17,49,162.93 - 15,710.00 = **11,18,173.11**.
-  It includes the 2 and 3 December settlements (paid after the statement closes) and two
-  settlements that never arrived at all: 63,764.27 on 1 October and 55,161.85 on 8 October.
-- **Short receipts** = per settlement date, expected minus credited, where a credit did
-  arrive but arrived light. Seven dates, 15,710.00 in total.
+- **Payouts not yet received** and **short receipts** are one matching problem, solved
+  at settlement level: each of the 208 settlements is paired with the bank credit that
+  paid it, exact amounts first and then the nearest credit within 10% of the value (a
+  credit that arrived light). A settlement with no credit left is "never arrived"; a
+  settlement whose credit is lower is "arrived short". That gives 18 settlements never
+  paid (11,18,173.11, including the 2 and 3 December payouts that fall after the
+  statement closes) and 7 settlements that arrived light (15,710.00). No threshold and
+  no date-level subtraction is involved.
 
 The cross-sheet check is worth pointing at: the aggregator sheets cover 1 Sep to 29 Nov
 (their last settlement week ends on the 29th), and inside that window their net order
@@ -123,7 +142,7 @@ Their Readme warns that it is raw. These are the specific things, counted:
 | Purchase-invoice dates in 4 formats in one column (`01-Sep-2026`, `01 Sep 2026`, `01-09-2026`, `01/09/26`) | 40 of 150 | parses all four, day-first |
 | Vendor names on bills that differ from the vendor master (`Shree Balaji` vs `Shree Balaji Cleaning Supplies Co.`) | 49 | joins on `Vendor ID`, never on name |
 | Petty cash rows carrying an outlet code (`BLR01`) instead of a name | 15 | mapped through the outlet master |
-| Misspelt outlet names (`Indira Nagar`, `Malleswaram`, `Kormangala`) | 12 | normalised, raw value kept in `outlet_raw` |
+| Misspelt outlet names (`Indira Nagar`, `Malleswaram`, `Kormangala`) | 12 | normalised; the raw text is kept in `cash_upi_variance.outlet_raw` and `petty_cash.outlet_raw` |
 | Bills with no vendor GSTIN | 26 | kept, reported |
 | Bills marked Paid with no payment reference | 65 | kept, reported |
 | Bank narrations cut short (`NEFT CR-RAGHAVENDRA RICE TRADE`) | many | classified by prefix plus MID or party name |
@@ -161,8 +180,15 @@ Added on top of the brief, because these are what an owner asks next:
 - "which month was best" - month by month, so a bad month is visible without a chart
 - "sales per seat" - net sales over the seats in the outlet master, the only fair way to
   compare a 90-seat dining room with a 12-seat takeaway counter
-- "how much did we pay vendors in October" - what actually left the bank, next to what
-  the accounts team marked as paid on the bills (they agree to the rupee)
+- "how much did we pay vendors in October" - what actually left the bank. Only the
+  period total reconciles against the bills, because bills carry no payment date, and
+  the answer says so
+- "how much cash never reached the bank" - cash collected at the counters, less petty
+  cash, less the shortfall the cashiers already recorded, against what was banked, with
+  the residual stated as unexplained (1,65,295.00)
+- "what is the card settlement shortfall" - card and UPI settled against the POS, with
+  the card gap expressed as an implied 2.72% merchant fee rather than called explained
+- "purchases by location" - what each outlet and the central kitchen bought
 
 It refuses two kinds of question on purpose:
 
@@ -187,7 +213,7 @@ src/qa.py           question -> intent + filters -> metric -> answer
 src/web.py          web chat (stdlib http.server)
 src/telegram_bot.py Telegram adapter, token from the environment
 src/cli.py          ask one question from the shell
-tests/              13 reconciliation checks, 7 routing checks
+tests/              17 reconciliation, 2 working-query, 7 routing checks
 data/               their tabs, unedited
 ```
 
