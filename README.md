@@ -12,7 +12,7 @@ answer is built when the question is asked, from the same sheet they supplied.
 
 ```bash
 python3 src/ingest.py        # load data/*.csv into db/namma.db (about 1 second)
-python3 tests/test_reconcile.py   # 12 checks against their own Summary tab
+python3 tests/test_reconcile.py   # 13 checks against their own Summary tab
 python3 src/web.py           # web chat on http://localhost:8000
 python3 src/cli.py "which outlet did best last month"
 ```
