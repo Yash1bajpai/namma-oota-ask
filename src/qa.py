@@ -440,16 +440,38 @@ def answer_payout(con, aggregator=None, month=None):
     ]
     headline = (f"{agg_label}, settlements paid in {when}: INR {m.inr(t['expected'] or 0)} "
                 f"expected, INR {m.inr(bank)} reached the bank")
+    # "and does it match our sales?" is half of the brief's first question, so it is
+    # answered here rather than deferred: our own POS sales for the same channel and
+    # month, printed against the settlements on one line, with the clock difference said
+    # out loud. The table above stays on one basis; this line is deliberately the bridge
+    # between the two.
+    pos_where = []
+    if aggregator:
+        pos_where.append(f"channel = '{aggregator}'")
+    if month:
+        pos_where.append(f"month = '{month}'")
+    pos_sql = ("SELECT COALESCE(SUM(net_sales),0) AS pos_net_sales, COUNT(*) AS outlet_days "
+               "FROM daily_sales")
+    if pos_where:
+        pos_sql += " WHERE " + " AND ".join(pos_where)
+    pos_row = m.q(con, pos_sql)[0]
+    pos = pos_row["pos_net_sales"] or 0.0
+    basis_word = "month" if month else "period"
+    comparison = (
+        f"Does it match our sales? Our own POS net sales through {agg_label} in {when} "
+        f"were INR {m.inr(pos)}, against INR {m.inr(t['expected'] or 0)} of settlements "
+        f"paid in the same {basis_word}. They are on different clocks: our sales are daily, their "
+        f"settlements are weekly runs that straddle month ends, so the two do not tie "
+        f"month by month and neither is wrong.")
     notes = [
         f"{t['settlements']} settlements, {t['orders'] or 0:,} orders. Every line in "
         f"this table is on the same basis: the month the settlement was paid in.",
-        "Does it match our sales? That needs the other clock. Our sales are daily; ask "
-        "\"compare Zomato payouts to sales for each outlet\" for the month-by-month "
-        "view, where our POS sales sit beside their net order value.",
+        "The line above compares that basis with our daily sales. For the same comparison "
+        "outlet by outlet, ask \"compare Zomato payouts to sales for each outlet\".",
     ]
-    return Answer(headline, ["Line", "INR"], rows,
+    return Answer(headline + "\n\n" + comparison, ["Line", "INR"], rows,
                   m.Result(headline=headline, columns=["Line", "INR"], rows=rows,
-                           sql=sql, params=params, notes=notes),
+                           sql=sql, params=params, notes=notes, extra_sql=[pos_sql]),
                   "payout", {"aggregator": aggregator, "month": month})
 
 
