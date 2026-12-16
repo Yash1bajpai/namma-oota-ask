@@ -127,13 +127,17 @@ def find_missing_month(text):
 
 def find_month(text):
     t = norm(text)
-    if re.search(r"\blast month\b|\bprevious month\b", t):
+    if re.search(r"\b(?:last|prev|previous) mo\b|\b(?:last|prev|previous) mth\b", t):
+        return "Nov-2026"
+    if re.search(r"\blast month\b|\bprevious month\b|\bprev month\b", t):
         return "Nov-2026"
     if re.search(r"\bthis month\b|\bcurrent month\b", t):
         return "Nov-2026"
-    if has(t, "last", "this", "previous", "current") and not has(t, "month", "months"):
-        # "last mnth" is last month; "last three months" is not, and is caught above
-        phrase, score = _closest_name(t.split(), {"month": "month"}, min_len=3)
+    if has(t, "last", "this", "prev", "previous", "current") and not has(t, "month",
+                                                                        "months"):
+        # "last mnth", "last mo" and "prev month" all mean last month; "last three
+        # months" is a period, and is caught above.
+        phrase, score = _closest_name(t.split(), {"month": "month"}, min_len=2)
         if phrase and score >= 0.75:
             return "Nov-2026"
     for word, month in MONTH_WORDS.items():
@@ -176,9 +180,25 @@ def find_vendor(con, text):
         if matched >= 2 or (matched == 1 and len(tokens) <= 2):
             hits.append((matched, len(tokens), row["vendor_id"], row["name"]))
     if not hits:
+        # "malnd oil mills": one misspelt token should still find the vendor, but only
+        # when exactly one vendor is that close, so a guess cannot pick among several.
+        near = _vendors_near(con, text)
+        if len(near) == 1:
+            return near[0]
         return None
     hits.sort(key=lambda h: (-h[0], h[1]))
     return hits[0][2], hits[0][3]
+
+
+def has_near(text, word, cutoff=FUZZY_TYPO):
+    """True when the question says the word, or a typo of it."""
+    t = norm(text)
+    if re.search(rf"\b{re.escape(word)}\b", t):
+        return True
+    for token in t.split():
+        if len(token) >= 4 and difflib.SequenceMatcher(None, token, word).ratio() >= cutoff:
+            return True
+    return False
 
 
 def has(text, *words):
@@ -232,7 +252,10 @@ NO_SALES = ("Central Kitchen - Bommasandra", "Staff Canteen (CK)")
 def answer_no_sales_here(con, outlet, month=None):
     """The kitchen and the canteen are cost centres in this sheet, not sales outlets."""
     res = m.purchases_by_location(con, outlet)
-    total = sum(float(str(r[2]).replace(",", "")) for r in res.rows)
+    # purchases_by_location already ends with a Total row; adding it again doubled the
+    # headline against the table printed under it.
+    body = [r for r in res.rows if str(r[0]).strip().lower() != "total"]
+    total = sum(float(str(r[2]).replace(",", "")) for r in body)
     headline = (f"{outlet} has no sales rows in the sheet: it is a cost centre. Its "
                 f"purchases are INR {m.inr(total)} in total")
     return Answer(headline, res.columns, res.rows, res, "no_sales_here",
@@ -372,7 +395,9 @@ def answer_purchases(con, location=None):
                   {"outlet": location})
 
 
-def answer_payables(con, outlet=None, vendor=None):
+def answer_payables(con, outlet=None, vendor=None, month=None):
+    if vendor and month:
+        return _no_vendor_month(vendor[1], month)
     if vendor:
         vendor_id, name = vendor
         res = m.vendor_detail(con, vendor_id)
@@ -425,7 +450,8 @@ def answer_quality(con):
 def _requested_count(text):
     """How many rows the question asked for, if it asked for a number."""
     t = norm(text)
-    found = re.search(r"\b(?:top|bottom|worst|best|first|last)\s+(\d+)\b", t)
+    found = re.search(r"\b(?:top|bottom|worst|best|first|last)\s+(\d+)\b"
+                      r"(?!\s*(?:month|months|week|weeks|day|days|year|years))", t)
     if found:
         return int(found.group(1))
     found = re.search(r"\b(\d+)\s+(?:outlets|vendors|bills|rows|stores)\b", t)
@@ -465,6 +491,18 @@ def _split_answer(con, question, session, last_answer):
 
 
 def route(con, question, session=None, last_answer=None):
+    try:
+        return _route_safely(con, question, session, last_answer)
+    except Exception as exc:                      # last resort: an answer, never a traceback
+        print("route failed:", type(exc).__name__, exc)
+        return Answer(
+            "That one broke while I was working it out, and I would rather tell you than "
+            "hand you a number I could not finish.\n\nTry asking it another way, or ask "
+            "\"what can you do\" for the shapes I handle.",
+            intent="refused")
+
+
+def _route_safely(con, question, session=None, last_answer=None):
     parts = _question_parts(question)
     if len(parts) > 1:
         answer, others = _split_answer(con, question, session, last_answer)
@@ -614,19 +652,35 @@ def _route(con, question, session=None, last_answer=None):
     if spend_word:
         return _no_spend_line(spend_word)
 
+    # ---- "how much did we pay ramesh, or owe ramesh": a payee the bot has never heard of
+    payee = re.search(r"\b(?:pay|paid|paying|owe|owes|owed)\s+([a-z][a-z]+)\b", t)
+    if payee and not vendor and not aggregator and payee.group(1) not in PAYEE_STOP:
+        near = _vendors_near(con, t)
+        if len(near) > 1:
+            # "malnd" is two different Malnads in this sheet: asking which one is the
+            # only honest answer, because the balances are different.
+            names = ", ".join(n for _, n in near)
+            return Answer(
+                f"More than one vendor matches \"{payee.group(1)}\": {names}. Their "
+                f"balances are different, so tell me which one and I will give you the "
+                f"figure.", intent="refused")
+        return _unknown_payee(payee.group(1))
+
     # ---- what we actually paid vendors, as opposed to what we still owe
     if has(t, "vendor", "vendors", "suppliers") and has(
             t, "paid", "pay", "payments", "paid out", "spent"):
         if has(t, "overdue") and has(t, "cash", "this week", "pay them", "afford"):
             return answer_overdue_cash(con)
         if has(t, "owe", "unpaid", "outstanding", "pending", "overdue", "haven", "havent",
-               "not paid", "yet to pay", "due"):
+               "not paid", "not pay", "didnt pay", "didn t pay", "did not pay",
+               "not yet paid", "yet to pay", "due"):
             return answer_payables(con, outlet, vendor)
         return answer_vendor_payments(con, month)
 
     # ---- payables
     if has(t, "owe", "owes", "owed", "payable", "payables", "unpaid", "outstanding",
-           "haven t paid", "havent paid", "not paid", "pending", "due"):
+           "haven t paid", "havent paid", "not paid", "not pay", "didnt pay",
+           "didn t pay", "did not pay", "not yet paid", "pending", "due"):
         if has(t, "overdue") and has(t, "cash", "this week", "pay them", "afford"):
             return answer_overdue_cash(con)
         return answer_payables(con, outlet, vendor)
@@ -638,11 +692,6 @@ def _route(con, question, session=None, last_answer=None):
         if has(t, "cash", "this week", "pay them"):
             return answer_overdue_cash(con)
         return answer_overdue_list(con)
-
-    # ---- "how much did we pay ramesh": a payee the bot has never heard of
-    payee = re.search(r"\b(?:pay|paid|paying)\s+([a-z][a-z]+)\b", t)
-    if payee and not vendor and not aggregator and payee.group(1) not in PAYEE_STOP:
-        return _unknown_payee(payee.group(1))
 
     # ---- "how much did <someone> pay us", with nobody recognised. Falling through
     #      here answered a different question with a confident number, which is the
@@ -688,6 +737,7 @@ def _route(con, question, session=None, last_answer=None):
 
     # ---- best month
     if has(t, "month", "months") and not has(t, "outlet", "outlets", "store", "branch") \
+            and not has_near(t, "outlet") \
             and has(t, "best", "worst", "compare", "trend", "which", "each", "every"):
         return answer_month_compare(con, outlet, worst=has(t, "worst", "lowest", "bottom"))
 
@@ -702,7 +752,8 @@ def _route(con, question, session=None, last_answer=None):
         return answer_sales_rank(con, month)
 
     # ---- best / worst outlet
-    if has(t, "outlet", "outlets", "store", "stores", "branch", "branches") and has(
+    if (has(t, "outlet", "outlets", "store", "stores", "branch", "branches")
+            or has_near(t, "outlet")) and has(
             t, "best", "top", "highest", "worst", "lowest", "bottom", "rank", "ranking",
             "performing"):
         return answer_sales_rank(con, month, worst=has(t, "worst", "lowest", "bottom"))
@@ -739,7 +790,7 @@ def _route(con, question, session=None, last_answer=None):
 
     # ---- a vendor named in the question
     if vendor and not has(t, "vendor master", "which vendors", "vendors overdue"):
-        return answer_payables(con, outlet, vendor)
+        return answer_payables(con, outlet, vendor, month)
 
     # ---- a share or percentage of sales: the channel split carries the share column
     if has(t, "percentage", "percent", "share", "proportion") and has(
@@ -968,6 +1019,30 @@ def _no_channel_ranking(aggregator):
            f"Ask \"compare {aggregator} payouts to sales for each outlet\" and I will "
            f"answer that."]
     return Answer("\n".join(msg), intent="refused")
+
+
+def _no_vendor_month(name, month):
+    msg = [f"I cannot give you {name} for {month} alone. The bills in this sheet carry a "
+           f"bill date and a due date but no payment date, so a payment cannot be tied to "
+           f"a month without inventing one.",
+           "",
+           f"What I can give you: {name}'s outstanding balance across the whole sheet, or "
+           f"the total we paid all vendors in {month} from the bank statement. Ask either "
+           f"and I will answer."]
+    return Answer("\n".join(msg), intent="refused")
+
+
+def _vendors_near(con, text):
+    """Vendors whose name has a token within a typo of a word in the question."""
+    words = [w for w in norm(text).split() if len(w) >= 4]
+    near = {}
+    for row in m.q(con, "SELECT vendor_id, name FROM vendors"):
+        for w in norm(row["name"]).split():
+            if w in VENDOR_STOP or len(w) < 4:
+                continue
+            if any(difflib.SequenceMatcher(None, qw, w).ratio() >= 0.85 for qw in words):
+                near[row["vendor_id"]] = row["name"]
+    return list(near.items())
 
 
 def _unknown_payee(word):
