@@ -95,6 +95,101 @@ class Routing(unittest.TestCase):
         self.assertNotEqual(second.text, first.text, "the follow-up repeated the answer")
         self.assertIn("Indiranagar", second.text)
 
+    def test_every_follow_up_narrows_or_says_it_cannot(self):
+        """The class, not the one instance.
+
+        Whatever the previous answer was, a follow-up that names an outlet, a channel
+        or a month must come back with that thing in it, or say plainly that this
+        figure has no such split. The failure on the live bot was the third option:
+        an answer that looked like it had narrowed and had not.
+        """
+        cases = [
+            ("How much did we sell in October?", "and for Indiranagar?", "Indiranagar"),
+            ("How much did we sell in October?", "and on Swiggy?", "Swiggy"),
+            ("sales by channel in October", "and for Indiranagar?", "Indiranagar"),
+            ("Which outlet did best last month?", "and for Indiranagar?", "Indiranagar"),
+            ("How much did Zomato pay us in October, and does it match our sales?",
+             "and for Indiranagar?", "Indiranagar"),
+            ("How much did Zomato pay us in October?", "and on Swiggy?", "Swiggy"),
+            ("How much did Zomato pay us in October?", "what about November?", "Nov-2026"),
+            ("Compare Zomato payouts to sales for each outlet in October",
+             "and for Indiranagar?", "Indiranagar"),
+            ("Compare Zomato payouts to sales for each outlet in October", "and on Swiggy?",
+             "Swiggy"),
+            ("Which vendors haven't we paid, and how much do we owe them?",
+             "and for Indiranagar?", "Indiranagar"),
+            ("how much did we take in cash vs card", "and for Indiranagar?", "Indiranagar"),
+            ("cash and upi mismatch", "and for Indiranagar?", "Indiranagar"),
+            ("petty cash in October", "and for Indiranagar?", "Indiranagar"),
+            ("purchases in October", "and for Indiranagar?", "Indiranagar"),
+            ("which month was best", "and for Indiranagar?", "Indiranagar"),
+            ("sales per seat", "what about October?", "Oct-2026"),
+            ("how much did we pay vendors in October", "what about November?", "Nov-2026"),
+            ("how much cash is in the bank", "what about October?", "Oct-2026"),
+            # these have no such split, and must say so rather than repeat themselves
+            ("sales per seat", "and for Indiranagar?", "Indiranagar"),
+            ("how much did we pay vendors in October", "and for Indiranagar?", "Indiranagar"),
+            ("which vendors are overdue", "and for Indiranagar?", "Indiranagar"),
+            ("How much cash never reached the bank?", "and for Indiranagar?", "Indiranagar"),
+            ("card and upi settlement gaps", "what about November?", "Nov-2026"),
+        ]
+        for base, follow, token in cases:
+            session = qa.Session()
+            first = self.ask(base, session)
+            second = self.ask(follow, session, first)
+            self.assertNotEqual(second.text, first.text,
+                                f"{base!r} then {follow!r}: repeated the previous answer")
+            self.assertTrue(second.intent == "cannot_narrow"
+                            or token.lower() in second.text.lower(),
+                            f"{base!r} then {follow!r}: {second.intent} answered "
+                            f"{second.text.splitlines()[0][:90]!r}")
+
+    def test_the_brief_example_survives_a_misspelt_aggregator(self):
+        """The brief's own example question, typed badly.
+
+        On the live bot on 16 Dec, "how much did zamato pay us in october and does it
+        match our sales?" came back as net sales for the whole chain, because the
+        misspelt name resolved to nothing and the question fell through to a different
+        metric. A reviewer typing that sentence slightly wrong must not get a confident
+        answer about something else.
+        """
+        cases = [
+            "How much did Zomato pay us in October, and does it match our sales?",
+            "how much did zomato pay us in october and does it match our sales?",
+            "how much did zamato pay us in october and does it match our sales?",
+            "how much did Zomato pay us in October?",
+            "how much did zamato pay us in october",
+            "how much did zomatoo pay us in october",
+        ]
+        for question in cases:
+            answer = self.ask(question)
+            self.assertEqual(answer.intent, "payout", question)
+            self.assertIn("24,20,192.77", answer.text, question)
+
+    def test_a_payer_it_does_not_know_is_refused_not_reinterpreted(self):
+        """When the name is not close enough to resolve, say so. Answering a different
+        question with a plausible number is the failure this guards."""
+        answer = self.ask("how much did amazon pay us in october")
+        self.assertEqual(answer.intent, "refused")
+        self.assertIn("Swiggy", answer.text)
+        self.assertIn("Zomato", answer.text)
+
+    def test_a_misspelt_outlet_still_narrows(self):
+        answer = self.ask("how much did we sell at indiranagr in october")
+        self.assertEqual(answer.intent, "sales_total")
+        self.assertIn("Indiranagar", answer.text)
+
+    def test_a_two_part_question_says_which_part_it_answered(self):
+        """The other half of the same class: when one sentence asks two things, the
+        router answers one. It must say which, instead of dropping the other silently."""
+        answer = self.ask("what is the bank balance and how much did Zomato pay us in October")
+        self.assertEqual(answer.intent, "payout")
+        self.assertIn("also asks about the bank balance", answer.text)
+        # the brief's own questions are single questions and must stay clean
+        for question in ("How much did Zomato pay us in October, and does it match our sales?",
+                         "Which vendors haven't we paid, and how much do we owe them?"):
+            self.assertNotIn("also asks about", self.ask(question).text, question)
+
     def test_working_traces_to_sql(self):
         session = qa.Session()
         first = self.ask("How much did Zomato pay us in October?", session)
