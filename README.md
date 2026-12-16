@@ -21,6 +21,86 @@ after that. That is the free tier sleeping when idle, not a fault. The bot behav
 same way: its first reply after a quiet spell can take up to a minute, so give it that
 before asking again.
 
+## The data, and what was wrong with it
+
+The sheet is deliberately untidy, and the untidiness is the work. Nothing is generated
+and no number is invented: `data/` is a straight copy of the 13 tabs linked from the
+assignment document, converted to CSV with no edits.
+
+| tab | rows | what it is |
+|---|---|---|
+| Daily sales | 2,946 | one row per outlet x channel x day |
+| Aggregator payouts | 208 | weekly Swiggy / Zomato settlements |
+| Bank statement | 2,087 | current account, 1 Sep - 30 Nov |
+| Purchase invoices | 150 | bills from 100 vendors (50 active) |
+| Catering invoices | 34 | corporate and event orders |
+| Petty cash | 218 | counter purchases by cashiers |
+| Cash-UPI variance | 159 | days the closing count did not match the POS |
+| Vendors / payables / outlets / bank accounts | 100 / 50 / 9 / 4 | master data |
+
+**The four date formats.** Purchase invoice dates arrive four ways in one column
+(`01-Nov-2026`, `01 Nov 2026`, `01-11-2026`, `01/11/26`), 40 rows in all. Every one is
+read day-first, because the column contains `17-09-2026` and `24/09/26`, which cannot be
+month-first. One parser tries the four formats in order and raises rather than guessing
+if none of them fits.
+
+**Vendor names that do not match.** 49 bills carry a name the vendor master does not
+have: "Shree Balaji" on the bill, "Shree Balaji Cleaning Supplies Co." in the master.
+Bills are matched by Vendor ID, never by name. Where an ID is absent, the fallback key
+ignores case, punctuation, "&" against "and", and Pvt/Ltd/Co/Enterprises/Traders.
+
+**One place for spelling.** Outlets appear as codes (`BLR01`, on 24 petty cash rows), as
+misspellings (`Indira Nagar`, on 11 cash-UPI rows) and as plain names everywhere else.
+One alias table normalises all of it at load, and it is the only place spelling is
+normalised. An outlet that is not in that table keeps its raw spelling rather than being
+folded silently into a neighbour.
+
+**A payables figure that had to be earned.** The payables tab's outstanding total did not
+tie to the bills on the first pass. It was worked back, column by column, until the two
+agreed to the paisa at INR 42,11,215.50, and `tests/test_reconcile.py` fails if that
+stops being true. A total that looks right is not the same as a total that reconciles.
+
+**Bank narrations that are cut short.** Bank rows say things like `NEFT CR-RAGHAVENDRA
+RICE TRADE`, with the counterparty truncated and no reference. They are classified by
+narration prefix plus the outlet's MID or the party name, and anything that cannot be
+classified is left as `other` rather than forced into the nearest category.
+
+**Settlements against the bank.** Each aggregator settlement either has a bank credit, a
+credit that arrived light, or none. They are matched at settlement level: exact amounts
+first, then the nearest credit within 10% of the value, so one short credit cannot shift
+onto its neighbour's money. 18 settlements have no credit at all, including the 2 and 3
+December payouts, which land after the statement closes. That is why the payout answer
+reports three different numbers, expected, reached the bank, and still to arrive, instead
+of one that pretends to be all three.
+
+### Three judgements, labelled as judgements
+
+- **INR 1,65,295.00 of counter cash never reached the bank, and nothing in the sheet
+  explains it.** It is reported as unexplained and deliberately not plugged. A plug would
+  make this one number look solved and every other number less trustworthy.
+- **Card settlements came in INR 1,18,471.19 below the POS.** That is consistent with a
+  2.72% merchant fee, and the answer says "implied", not "fee", because the sheet never
+  states the rate.
+- **50 of the 100 vendors are marked Inactive.** They stay in the master and are
+  excluded from payables. Keeping them is the record; excluding them is the judgement,
+  and the answer says which it did.
+
+### What it refuses rather than guesses
+
+Spending by category, such as rent, salaries, power or GST paid: the bank statement has
+those categories, but there is no total of them here, so it says so and points at what it
+does have. Profit: there is no cost of goods and no expense classification in the sheet.
+Customer counts: it counts orders and covers, not people, and will not use one as a
+stand-in for the other. Anything after 30 November: the data stops there, and a question
+about December gets that sentence rather than a neighbouring month's answer.
+
+Every count above is the bot's own. Ask it **"what is messy in this data"** and it
+answers with the counted list from the same query the loader writes: the four date
+formats, the name mismatches, the missing GSTINs, the paid bills with no payment
+reference, and the one bank row with no amount. If a number in this section and a number
+in that answer ever disagree, one of them is a bug, and `tests/test_reconcile.py` is
+where that shows up first.
+
 ## Try it
 
 ```bash
@@ -62,25 +142,6 @@ covered in `tests/test_telegram.py`.
 The bot and the web chat are Python 3.10+ standard library only. The Telegram adapter
 needs `requests`, and the demo recorder needs `websocket-client`; nothing else. No API
 keys, and no model call at answer time.
-
-## The data
-
-They supplied it, so it is used exactly as given. `data/` is a straight copy of the
-Google Sheet linked from the assignment document ("Restaurant chain dummy data Sep-Nov
-2026", 13 tabs), converted to CSV with no edits:
-
-| tab | rows | what it is |
-|---|---|---|
-| Daily sales | 2,946 | one row per outlet x channel x day |
-| Aggregator payouts | 208 | weekly Swiggy / Zomato settlements |
-| Bank statement | 2,087 | current account, 1 Sep - 30 Nov |
-| Purchase invoices | 150 | bills from 100 vendors (50 active) |
-| Catering invoices | 34 | corporate and event orders |
-| Petty cash | 218 | counter purchases by cashiers |
-| Cash-UPI variance | 159 | days the closing count did not match the POS |
-| Vendors / payables / outlets / bank accounts | 100 / 50 / 9 / 4 | master data |
-
-Nothing is generated, and no number is invented. The only work is cleaning and typing.
 
 ## How a number is produced, and how you check it
 
@@ -168,24 +229,7 @@ The cross-sheet check is worth pointing at: the aggregator sheets cover 1 Sep to
 value equals our POS net sales to the rupee, for both Swiggy and Zomato. Two systems,
 same money.
 
-## Where the data is messy, and what I did about it
-
-Their Readme warns that it is raw. These are the specific things, counted:
-
-| what | count | what the loader does |
-|---|---|---|
-| Purchase-invoice dates in 4 formats in one column (`01-Sep-2026`, `01 Sep 2026`, `01-09-2026`, `01/09/26`) | 40 of 150 | parses all four, day-first |
-| Vendor names on bills that differ from the vendor master (`Shree Balaji` vs `Shree Balaji Cleaning Supplies Co.`) | 49 | joins on `Vendor ID`, never on name |
-| Petty cash rows carrying an outlet code (`BLR01`) instead of a name | 15 | mapped through the outlet master |
-| Misspelt outlet names (`Indira Nagar`, `Malleswaram`, `Kormangala`) | 12 | normalised; the raw text is kept in `cash_upi_variance.outlet_raw` and `petty_cash.outlet_raw` |
-| Bills with no vendor GSTIN | 26 | kept, reported |
-| Bills marked Paid with no payment reference | 65 | kept, reported |
-| Bank narrations cut short (`NEFT CR-RAGHAVENDRA RICE TRADE`) | many | classified by prefix plus MID or party name |
-
-Day-first is not a guess: the column contains `17-09-2026` and `24/09/26`, which cannot
-be month-first.
-
-Assumptions, stated plainly:
+## Assumptions, stated plainly
 
 1. `Net sales` is the figure that ties to their Summary tab, so it is what "sales" means
    everywhere in the bot. Gross, discounts, GST and total billed are reported alongside.
