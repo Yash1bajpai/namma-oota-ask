@@ -179,7 +179,7 @@ CASES = [
     ("how much did we sell on credit", ("tender",), ("On credit",), (), "credit sales"),
     ("compare october and november sales", ("month_compare",), (), (), "two months named"),
     ("is our data complete", ("quality",), (), (), "is the data any good"),
-    ("how many orders did we take in october", ("orders",), ("33,610", "1,005 outlet-days"), (),
+    ("how many orders did we take in october", ("orders",), ("33,610", "248 outlet-days"), (),
      "an order count, every number formatted the same way"),
     ("how many orders at indiranagar in october", ("orders",), ("5,246",), ("33,610",),
      "an order count narrowed by outlet"),
@@ -190,6 +190,29 @@ CASES = [
     ("which outlet had the lowest sales last month", ("sales_rank",), ("Electronic City",), (),
      "lowest instead of worst"),
     ("how much money did swiggy send us in october", ("payout",), ("Swiggy",), (), "sent us = pay"),
+
+    # ------------------------------- round five: the reviewer's second pass, all real
+    ("cash vs upi split for central kitchen", ("tender", "refused", "no_sales_here"), (), (),
+     "a split for a cost centre with no rows must not crash"),
+    ("central kitchen sales in October", ("no_sales_here",), ("36,85,675.70",),
+     ("73,71,351.40",), "the headline must not count its own Total row"),
+    ("canteen sales in October", ("no_sales_here",), ("15,95,842.00",), ("31,91,684.00",),
+     "the same, for the staff canteen"),
+    ("which vendors did we not pay", ("payables",), ("42,11,215.50",), ("65,81,937.80",),
+     "not pay is what we owe, not what we paid"),
+    ("who did we not pay", ("payables",), ("42,11,215.50",), (), "not pay, no vendor word"),
+    ("how much do we owe ramesh", ("refused",), ("could not tell",), (), "an unknown vendor in an owe question"),
+    ("how much did we owe malnd", ("vendor_detail", "payables", "refused"), ("Malnad",), (),
+     "a misspelt vendor name"),
+    ("which outlet did best last mo", ("sales_rank",), ("Nov-2026",), (), "last mo"),
+    ("which outlet did best prev month", ("sales_rank",), ("Nov-2026",), (), "prev month"),
+    ("which outlt did best last month", ("sales_rank",), ("Koramangala",), (), "misspelt outlet"),
+    ("how much did we sell in the last 3 months", ("sales_total",), ("4,55,42,119.00",),
+     ("top 3 of",), "a period, not a row count"),
+    ("how much did we pay Malnad in October", ("refused",), ("no payment date",), (),
+     "a per-month vendor payment the sheet cannot answer"),
+    ("how many orders did we take in october", ("orders",), ("248 outlet-days",), (),
+     "outlet-days are days, not rows"),
 ]
 
 # (first question, follow-up, accepted intents, must contain, must not contain, label)
@@ -235,7 +258,11 @@ def run():
     con = m.connect()
     rows, passed = [], 0
     for question, intents, must, must_not, label in CASES:
-        answer = qa.route(con, question, qa.Session(), None)
+        try:
+            answer = qa.route(con, question, qa.Session(), None)
+        except Exception as exc:                 # a traceback is the worst answer of all
+            rows.append((False, label, question, type(exc).__name__, str(exc)[:90]))
+            continue
         text = haystack(answer)
         ok = (answer.intent in intents and all(s in text for s in must)
               and not any(s in text for s in must_not))
@@ -243,8 +270,13 @@ def run():
         rows.append((ok, label, question, answer.intent, text.splitlines()[0][:96]))
     for base, follow, intents, must, must_not, label in FOLLOWS:
         session = qa.Session()
-        first = qa.route(con, base, session, None)
-        answer = qa.route(con, follow, session, first)
+        try:
+            first = qa.route(con, base, session, None)
+            answer = qa.route(con, follow, session, first)
+        except Exception as exc:
+            rows.append((False, label, f"{base} -> {follow}", type(exc).__name__,
+                         str(exc)[:90]))
+            continue
         text = haystack(answer)
         ok = (answer.intent in intents and all(s in text for s in must)
               and not any(s in text for s in must_not))
