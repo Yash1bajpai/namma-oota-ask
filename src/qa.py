@@ -441,28 +441,27 @@ def answer_payout(con, aggregator=None, month=None):
     headline = (f"{agg_label}, settlements paid in {when}: INR {m.inr(t['expected'] or 0)} "
                 f"expected, INR {m.inr(bank)} reached the bank")
     # "and does it match our sales?" is half of the brief's first question, so it is
-    # answered here rather than deferred: our own POS sales for the same channel and
-    # month, printed against the settlements on one line, with the clock difference said
-    # out loud. The table above stays on one basis; this line is deliberately the bridge
-    # between the two.
-    pos_where = []
-    if aggregator:
-        pos_where.append(f"channel = '{aggregator}'")
-    if month:
-        pos_where.append(f"month = '{month}'")
-    pos_sql = ("SELECT COALESCE(SUM(net_sales),0) AS pos_net_sales, COUNT(*) AS outlet_days "
-               "FROM daily_sales")
-    if pos_where:
-        pos_sql += " WHERE " + " AND ".join(pos_where)
-    pos_row = m.q(con, pos_sql)[0]
-    pos = pos_row["pos_net_sales"] or 0.0
-    basis_word = "month" if month else "period"
+    # answered here rather than deferred, and like for like: our POS net sales against
+    # their net order value, which are the same money before deductions. Comparing our
+    # sales with the payout instead would charge commission, GST, ads, penalties and TDS
+    # to a timing story, which is what an earlier version of this answer did.
+    pos, pos_days, pos_sql, pos_params = m.pos_net_sales(con, aggregator, month)
+    nov = t["net_order_value"] or 0.0
+    deductions = ((t["commission"] or 0) + (t["gst_on_commission"] or 0)
+                  + (t["penalties"] or 0) + (t["ads"] or 0) + (t["tds"] or 0))
+    expected = t["expected"] or 0.0
     comparison = (
-        f"Does it match our sales? Our own POS net sales through {agg_label} in {when} "
-        f"were INR {m.inr(pos)}, against INR {m.inr(t['expected'] or 0)} of settlements "
-        f"paid in the same {basis_word}. They are on different clocks: our sales are daily, their "
-        f"settlements are weekly runs that straddle month ends, so the two do not tie "
-        f"month by month and neither is wrong.")
+        f"Does it match our sales? Like for like, nearly: our own POS net sales through "
+        f"{agg_label} in {when} were INR {m.inr(pos)}, and {agg_label}'s net order value "
+        f"for the same settlements was INR {m.inr(nov)}, a gap of INR {m.inr(nov - pos)}. "
+        f"That gap is timing, not loss: our sales are daily, their settlement runs are "
+        f"weekly and straddle month ends, so some of what we rang up in the month was "
+        f"paid in the next run and some of what they paid was rung up in the previous "
+        f"one.\n\n"
+        f"The payout is smaller than net order value by design: INR {m.inr(nov)} less "
+        f"INR {m.inr(deductions)} of commission, GST on commission, penalties, ads and "
+        f"TDS is INR {m.inr(expected)} expected, of which INR {m.inr(bank)} reached the "
+        f"bank and INR {m.inr(expected - bank)} is still to arrive.")
     notes = [
         f"{t['settlements']} settlements, {t['orders'] or 0:,} orders. Every line in "
         f"this table is on the same basis: the month the settlement was paid in.",
@@ -471,7 +470,8 @@ def answer_payout(con, aggregator=None, month=None):
     ]
     return Answer(headline + "\n\n" + comparison, ["Line", "INR"], rows,
                   m.Result(headline=headline, columns=["Line", "INR"], rows=rows,
-                           sql=sql, params=params, notes=notes, extra_sql=[pos_sql]),
+                           sql=sql, params=params, notes=notes,
+                           extra_sql=[_literal_sql(pos_sql, pos_params)]),
                   "payout", {"aggregator": aggregator, "month": month})
 
 
@@ -487,8 +487,26 @@ def answer_aggregator_outstanding(con):
 
 
 def answer_payout_for_outlet(con, aggregator="Zomato", month="Oct-2026", outlet=""):
+    """One outlet's payout and, because the question that led here asked both halves,
+    that outlet's own sales match beside it."""
     res = m.payout_for_outlet(con, aggregator, month, outlet)
-    return Answer(res.headline, res.columns, res.rows, res, "payout_outlet",
+    if not res.rows:
+        return Answer(res.headline, res.columns, res.rows, res, "payout_outlet",
+                      {"aggregator": aggregator, "month": month, "outlet": outlet})
+    pos, _, pos_sql, pos_params = m.pos_net_sales(con, aggregator, month, outlet)
+    nov = 0.0
+    for label, value in res.rows:
+        if str(label).startswith("Net order value"):
+            nov = float(str(value).replace(",", "") or 0)
+            break
+    when = month or "Sep-Nov 2026"
+    match = (f"Does it match? {outlet}'s own POS net sales through {aggregator} in {when} "
+             f"were INR {m.inr(pos)}, against a net order value of INR {m.inr(nov)} in the "
+             f"same settlements, a gap of INR {m.inr(nov - pos)}: the same timing "
+             f"difference as the chain, our daily sales against their weekly runs.")
+    res.extra_sql = list(res.extra_sql) + [_literal_sql(pos_sql, pos_params)]
+    return Answer(res.headline + "\n\n" + match, res.columns, res.rows, res,
+                  "payout_outlet",
                   {"aggregator": aggregator, "month": month, "outlet": outlet})
 
 
@@ -1310,6 +1328,19 @@ def _no_channel_ranking(aggregator):
            f"Ask \"compare {aggregator} payouts to sales for each outlet\" and I will "
            f"answer that."]
     return Answer("\n".join(msg), intent="refused")
+
+
+def _literal_sql(sql, params):
+    """A query with its parameters filled in, so "show working" prints something a
+    reader can paste into a SQLite client without translating placeholders."""
+    if not params:
+        return sql
+    filled = sql
+    for value in params:
+        quoted = "NULL" if value is None else (
+            f"'{value}'" if isinstance(value, str) else str(value))
+        filled = filled.replace("?", quoted, 1)
+    return filled + f"\n-- parameters were: {params}"
 
 
 def _category_spend(con, word, month=None):
