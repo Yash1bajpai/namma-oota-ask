@@ -166,7 +166,8 @@ def tender_split(con, month=None, outlet=None):
         ("Rows add up to", inr(r["tendered"]), "must equal total billed"),
     ]
     return Result(
-        headline=(f"How the money came in, {month or 'Sep-Nov 2026'}: "
+        headline=(f"{outlet + ': ' if outlet else ''}How the money came in, "
+                  f"{month or 'Sep-Nov 2026'}: "
                   f"INR {inr(r['billed'])} billed, of which INR {inr(r['net_sales'])} "
                   f"is net sales and INR {inr(r['gst'])} is GST"),
         columns=["Line", "INR", "Basis"], rows=rows, sql=sql, params=tuple(params),
@@ -335,6 +336,53 @@ def payout_vs_sales_by_outlet(con, aggregator="Zomato", month="Oct-2026"):
                "GST on commission, penalties, ads and TDS, plus week-vs-month timing."])
 
 
+def payout_vs_sales_for_outlet(con, aggregator="Zomato", month="Oct-2026", outlet=""):
+    """One row of payout_vs_sales_by_outlet, for a follow-up that names an outlet.
+
+    Same basis as the table it narrows (settlement weeks ending in the month), so the
+    row matches the one the reader just saw instead of quietly switching basis.
+    """
+    sql = """WITH sales AS (
+               SELECT o.code, o.name, SUM(d.net_sales) AS our_sales
+               FROM daily_sales d JOIN outlets o ON o.code = d.outlet_code
+               WHERE d.channel = ? AND d.month = ? AND o.name = ?
+               GROUP BY o.code, o.name
+             ), pay AS (
+               SELECT o.code, SUM(p.net_order_value) AS agg_sales,
+                      SUM(p.commission + p.gst_on_commission + p.penalties + p.ads + p.tds) AS deductions,
+                      SUM(p.payout_expected) AS payout
+               FROM payouts p JOIN outlets o
+                    ON o.zomato_id = p.restaurant_id OR o.swiggy_id = p.restaurant_id
+               WHERE p.aggregator = ? AND substr(p.period_to,1,7) = ?
+               GROUP BY o.code
+             )
+             SELECT s.name, s.our_sales, COALESCE(p.agg_sales,0) AS agg_sales,
+                    COALESCE(p.deductions,0) AS deductions, COALESCE(p.payout,0) AS payout,
+                    s.our_sales - COALESCE(p.payout,0) AS gap
+             FROM sales s LEFT JOIN pay p ON p.code = s.code"""
+    params = (aggregator, month, outlet, aggregator, _ym(month))
+    rows = q(con, sql, params)
+    columns = ["Outlet", "Our net sales", "Their net order value", "Deductions",
+               "Payout", "Sales not paid out"]
+    notes = ["This is the outlet's own row from the per-outlet comparison, on the same "
+             "settlement weeks the full table uses.",
+             "'Their net order value' is what the aggregator says customers paid. 'Our net "
+             "sales' is what our POS recorded. The gap is commission, GST on commission, "
+             "penalties, ads and TDS, plus week-vs-month timing."]
+    if not rows:
+        return Result(headline=f"No {aggregator} sales for {outlet} in {month}",
+                      columns=columns, rows=[], sql=sql, params=params, notes=notes)
+    r = rows[0]
+    return Result(
+        headline=(f"{outlet}, {month}: sold INR {inr(r['our_sales'])} through {aggregator}, "
+                  f"{aggregator} paid out INR {inr(r['payout'])}, so INR {inr(r['gap'])} of "
+                  f"it was not paid out"),
+        columns=columns,
+        rows=[(r["name"], inr(r["our_sales"]), inr(r["agg_sales"]), inr(r["deductions"]),
+               inr(r["payout"]), inr(r["gap"]))],
+        sql=sql, params=params, notes=notes)
+
+
 def payout_for_outlet(con, aggregator="Zomato", month="Oct-2026", outlet=""):
     """One outlet's share of the month's payouts, on the same basis as the headline.
 
@@ -405,8 +453,9 @@ def payables(con, outlet=None, overdue_only=False):
     out = [(r["vendor"], r["vendor_id"], inr(r["outstanding"]), inr(r["overdue"]),
             r["oldest_due"] or "-") for r in rows]
     return Result(
-        headline=(f"Vendors unpaid as at 30 Nov 2026: {len(rows)} vendors, "
-                  f"INR {inr(total)} outstanding, INR {inr(overdue)} already overdue"),
+        headline=(f"{outlet + ': ' if outlet else ''}Vendors unpaid as at 30 Nov 2026: "
+                  f"{len(rows)} vendors, INR {inr(total)} outstanding, "
+                  f"INR {inr(overdue)} already overdue"),
         columns=["Vendor", "ID", "Outstanding", "Of which overdue", "Oldest due"],
         rows=out, sql=sql, params=p,
         notes=["Every vendor with a balance is listed, not a top-N. A balance under "
@@ -514,10 +563,18 @@ def bank_summary(con, month=None):
     }
     out = [(labels.get(r["category"], r["category"]), inr(r["inflow"] or 0),
             inr(r["outflow"] or 0)) for r in rows]
-    close_sql = "SELECT balance FROM bank_statement ORDER BY row_no DESC LIMIT 1"
-    close = q(con, close_sql)[0]["balance"]
+    if month:
+        close_sql = ("SELECT balance FROM bank_statement WHERE substr(txn_date,1,7) = ? "
+                     "ORDER BY row_no DESC LIMIT 1")
+        close_rows = q(con, close_sql, (_ym(month),))
+        close = close_rows[0]["balance"] if close_rows else 0.0
+        when = f"end of {month}"
+    else:
+        close_sql = "SELECT balance FROM bank_statement ORDER BY row_no DESC LIMIT 1"
+        close = q(con, close_sql)[0]["balance"]
+        when = "30 Nov 2026"
     return Result(
-        headline=f"Bank closing balance, 30 Nov 2026: INR {inr(close)}",
+        headline=f"Bank closing balance, {when}: INR {inr(close)}",
         columns=["Category", "In", "Out"], rows=out, sql=sql, params=tuple(params),
         extra_sql=[close_sql],
         notes=["Balance is the running balance on the last line of the statement."])
@@ -541,8 +598,8 @@ def cash_upi_variance(con, outlet=None):
     worst = q(con, worst_sql, params)
     out = [(w["date"], w["outlet"], inr(w["net_diff"]), w["remarks"] or "") for w in worst]
     return Result(
-        headline=(f"Cash and UPI mismatch on {r['days']} days, net INR {inr(r['net_diff'] or 0)} "
-                  f"across the period"),
+        headline=(f"{outlet + ': ' if outlet else ''}Cash and UPI mismatch on "
+                  f"{r['days']} days, net INR {inr(r['net_diff'] or 0)} across the period"),
         columns=["Date", "Outlet", "Net difference", "Cashier remark"], rows=out,
         sql=sql, params=tuple(params), extra_sql=[worst_sql],
         notes=["A positive number means more was counted than the POS recorded."])
@@ -564,7 +621,8 @@ def petty_cash(con, month=None, outlet=None):
     items = q(con, items_sql, params)
     out = [(i["item"], inr(i["amount"]), i["n"]) for i in items]
     return Result(
-        headline=f"Petty cash spent: INR {inr(r['amount'] or 0)} over {r['entries']} entries",
+        headline=(f"{outlet + ': ' if outlet else ''}Petty cash spent: "
+                  f"INR {inr(r['amount'] or 0)} over {r['entries']} entries"),
         columns=["Item", "Amount", "Entries"], rows=out, sql=sql, extra_sql=[items_sql],
         params=tuple(params),
         notes=[f"INR {inr(r['no_bill'] or 0)} of it has no bill attached."])
@@ -684,7 +742,8 @@ def purchases_by_location(con, location=None):
                 inr(sum(r["invoiced"] for r in rows)), inr(sum(r["paid"] for r in rows)),
                 inr(sum(r["due"] for r in rows))))
     return Result(
-        headline=(f"Purchases by location: INR {inr(sum(r['invoiced'] for r in rows))} "
+        headline=(f"{location + ': ' if location else 'Purchases by location: '}"
+                  f"INR {inr(sum(r['invoiced'] for r in rows))} "
                   f"across {sum(r['invoices'] for r in rows)} bills"),
         columns=["Bill to", "Bills", "Invoiced", "Paid", "Balance"], rows=out,
         sql=sql, params=tuple(params),
