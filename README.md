@@ -13,8 +13,13 @@ answer is built when the question is asked, from the same sheet they supplied.
 https://namma-oota-ask.onrender.com - free Render web service, Singapore region, built
 from this repo. Ask it the three questions from the brief.
 
+https://t.me/nammaootabot - the same engine over Telegram, on the same host, answering
+the same questions. Send it anything from the brief.
+
 The first load can take up to a minute while the free instance wakes, and it is instant
-after that. That is the free tier sleeping when idle, not a fault.
+after that. That is the free tier sleeping when idle, not a fault. The bot behaves the
+same way: its first reply after a quiet spell can take up to a minute, so give it that
+before asking again.
 
 ## Try it
 
@@ -42,12 +47,17 @@ export TELEGRAM_BOT_TOKEN='...'    # from @BotFather; never stored in this repo
 python3 src/telegram_bot.py
 ```
 
-It polls, so it needs no public URL - just a process that stays up. Two things worth
-knowing: Telegram rejects any message over 4,096 characters, so a long answer (the full
-vendor list is over 4,000) is split across messages with the table's tags kept balanced;
-and Telegram holds undelivered updates for up to 24 hours, so a question asked while the
-process is asleep is answered late rather than lost. Both are covered in
-`tests/test_telegram.py`.
+The live copy runs in webhook mode: the same web service answers Telegram's POST at
+`/telegram/<secret>`, checks the secret in the path and in the header Telegram sends with
+it, acknowledges at once, and answers from a background thread. A slow cold start then
+delays a reply instead of failing the delivery. `src/telegram_bot.py` still polls if you
+would rather run it that way; polling needs no public URL, just a process that stays up.
+
+Two things worth knowing either way: Telegram rejects any message over 4,096 characters,
+so a long answer (the full vendor list is over 4,000) is split across messages with the
+table's tags kept balanced; and Telegram holds undelivered updates for up to 24 hours, so
+a question asked while the process is asleep is answered late rather than lost. Both are
+covered in `tests/test_telegram.py`.
 
 The bot and the web chat are Python 3.10+ standard library only. The Telegram adapter
 needs `requests`, and the demo recorder needs `websocket-client`; nothing else. No API
@@ -115,7 +125,7 @@ straddle month ends; the money lands a few days after the settlement date.
 ## The answer key: 18 checks, all passing
 
 `python3 tests/test_reconcile.py` compares the recomputed books against the client's
-own Summary tab, calling the bot's own metric functions. Current output: 17 checks,
+own Summary tab, calling the bot's own metric functions. Current output: 18 checks,
 all passing.
 
 | check | result |
@@ -235,13 +245,14 @@ src/ingest.py       CSV -> SQLite, with the cleaning rules above
 src/schema.sql      the tables
 src/metrics.py      every number the bot can say, one SQL statement each
 src/qa.py           question -> intent + filters -> metric -> answer
-src/web.py          web chat (stdlib http.server)
-src/telegram_bot.py Telegram adapter, token from the environment
+src/web.py          web chat and the Telegram webhook route (stdlib http.server)
+src/telegram_bot.py Telegram adapter, long polling, token from the environment
+src/telegram_webhook.py  Telegram webhook adapter, the mode the live copy uses
 src/cli.py          ask one question from the shell
 Dockerfile          image build, database built at build time
 Procfile            web: python3 src/ingest.py && python3 src/web.py
 render.yaml         the same thing for Render
-tests/              18 reconciliation, 2 working-query, 7 routing, 4 Telegram checks
+tests/              18 reconciliation, 2 working-query, 7 routing, 4 Telegram, 18 webhook
 data/               their tabs, unedited
 ```
 
