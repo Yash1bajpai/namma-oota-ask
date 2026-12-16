@@ -107,6 +107,15 @@ MONTHS_NOT_IN_DATA = ("january", "february", "march", "april", "june", "july", "
                       "december", "jan", "feb", "mar", "apr", "jun", "jul", "aug", "dec")
 
 
+def _months_named(t):
+    """Every month the question names, in the order they appear."""
+    found = []
+    for word in re.findall(r"\b[a-z]+\b", t):
+        if word in MONTH_WORDS and MONTH_WORDS[word] not in found:
+            found.append(MONTH_WORDS[word])
+    return found
+
+
 def find_missing_month(text):
     """A month named in the question that this sheet has no rows for."""
     t = norm(text)
@@ -122,6 +131,11 @@ def find_month(text):
         return "Nov-2026"
     if re.search(r"\bthis month\b|\bcurrent month\b", t):
         return "Nov-2026"
+    if has(t, "last", "this", "previous", "current") and not has(t, "month", "months"):
+        # "last mnth" is last month; "last three months" is not, and is caught above
+        phrase, score = _closest_name(t.split(), {"month": "month"}, min_len=3)
+        if phrase and score >= 0.75:
+            return "Nov-2026"
     for word, month in MONTH_WORDS.items():
         if re.search(rf"\b{word}\b", t):
             return month
@@ -257,17 +271,15 @@ def answer_payout(con, aggregator=None, month=None):
     t, sql, params = m._payout_totals(con, aggregator, month, "payout_date")
     agg_label = aggregator or "Swiggy and Zomato"
     when = month or "Sep-Nov 2026"
-    bank = 0.0
+    # No month means the whole period, and the bank side has to be summed the same way:
+    # leaving it at zero printed "INR 0.00 reached the bank", which is a false statement.
+    where, bparams = ["category = 'aggregator_receipt'"], []
+    if aggregator:
+        where.append("party = ?"); bparams.append(aggregator)
     if month:
-        if aggregator:
-            bank = m.q(con, """SELECT COALESCE(SUM(deposit),0) AS v FROM bank_statement
-                               WHERE category='aggregator_receipt' AND party = ?
-                                 AND substr(txn_date,1,7) = ?""",
-                       (aggregator, m._ym(month)))[0]["v"] or 0.0
-        else:
-            bank = m.q(con, """SELECT COALESCE(SUM(deposit),0) AS v FROM bank_statement
-                               WHERE category='aggregator_receipt'
-                                 AND substr(txn_date,1,7) = ?""", (m._ym(month),))[0]["v"] or 0.0
+        where.append("substr(txn_date,1,7) = ?"); bparams.append(m._ym(month))
+    bank = m.q(con, f"""SELECT COALESCE(SUM(deposit),0) AS v FROM bank_statement
+                        WHERE {' AND '.join(where)}""", tuple(bparams))[0]["v"] or 0.0
 
     rows = [
         ("Net order value (what customers paid)", m.inr(t["net_order_value"] or 0)),
@@ -293,6 +305,11 @@ def answer_payout(con, aggregator=None, month=None):
                   m.Result(headline=headline, columns=["Line", "INR"], rows=rows,
                            sql=sql, params=params, notes=notes),
                   "payout", {"aggregator": aggregator, "month": month})
+
+
+def answer_aggregator_outstanding(con):
+    res = m.aggregator_outstanding(con)
+    return Answer(res.headline, res.columns, res.rows, res, "aggregator_outstanding", {})
 
 
 def answer_payout_for_outlet(con, aggregator="Zomato", month="Oct-2026", outlet=""):
@@ -409,8 +426,45 @@ def _requested_count(text):
     return int(found.group(1)) if found else None
 
 
+DEAD = ("refused", "help", "working", "cannot_narrow")
+
+
+def _split_answer(con, question, session, last_answer):
+    """(answer, other intents) for a sentence that asks more than one thing.
+
+    The first question is the one answered, in the order it was asked; the rest are
+    named so the reader knows a second question is still outstanding. Answering a third
+    thing that neither half asked for was the worst version of this.
+
+    Splitting only stands when every part is a question the bot can answer. "cash and
+    upi mismatch at Whitefield" and "which vendors are overdue, and what happens to
+    cash if we pay them all this week" are one question each that happen to contain
+    "and", and they route whole.
+    """
+    parts = _question_parts(question)
+    whole = _route(con, question, session, last_answer)
+    if whole.intent in DEAD:
+        return whole, []
+    first = _route(con, parts[0], session, last_answer)
+    if first.intent in DEAD:
+        return whole, []
+    others = []
+    for part in parts[1:]:
+        other = _route(con, part, Session(), None)
+        if other.intent in DEAD:
+            return whole, []
+        if other.intent != first.intent and other.intent not in others:
+            others.append(other.intent)
+    return first, others
+
+
 def route(con, question, session=None, last_answer=None):
-    answer = _route(con, question, session, last_answer)
+    parts = _question_parts(question)
+    if len(parts) > 1:
+        answer, others = _split_answer(con, question, session, last_answer)
+    else:
+        answer = _route(con, question, session, last_answer)
+        others = []
     if session is not None and answer.intent not in ("help", "working", "refused",
                                                     "cannot_narrow"):
         session.last_intent = answer.intent
@@ -430,10 +484,9 @@ def route(con, question, session=None, last_answer=None):
             answer.text += (f"\n\nYou asked for {wanted}; there are only {total} {unit} in "
                             f"this sheet, so this is all of them.")
     if answer.intent not in ("help", "working", "refused", "cannot_narrow"):
-        others = _other_parts(question, answer.intent)
         if others:
-            said = SECOND_ASK_LABEL.get(answer.intent, "one part of it")
-            missed = " and ".join(SECOND_ASK_LABEL[o] for o in others[:2])
+            said = _label(answer.intent)
+            missed = " and ".join(_label(o) for o in others[:2])
             answer.text += (f"\n\nThat sentence also asks about {missed}, and I answered "
                             f"{said}. Ask the other one on its own and I will answer it.")
     return answer
@@ -513,7 +566,7 @@ def _route(con, question, session=None, last_answer=None):
 
     # ---- data quality
     if has(t, "messy", "dirty", "quality", "assumption", "what is wrong", "what s wrong",
-           "missing", "duplicate"):
+           "missing", "duplicate", "complete", "completeness", "trust", "reliable"):
         return answer_quality(con)
 
     # ---- catering, before the payables branch, because "outstanding" is both
@@ -522,8 +575,9 @@ def _route(con, question, session=None, last_answer=None):
         return answer_catering(con)
 
     # ---- cash collected against cash banked
-    if has(t, "cash") and has(t, "banked", "deposit", "deposits", "reconcil",
-                                   "reconciliation", "never reached") and not has(t, "petty"):
+    if has(t, "cash") and has(t, "banked", "deposit", "deposits", "deposited", "reconcil",
+                                   "reconciliation", "never reached", "never deposited",
+                                   "not deposited") and not has(t, "petty"):
         return answer_cash_recon(con)
 
     # ---- card and UPI settlement gaps
@@ -536,8 +590,14 @@ def _route(con, question, session=None, last_answer=None):
         return answer_purchases(con, outlet)
 
     # ---- money owed to us by a vendor: the sheet records the other direction
-    if has(t, "owes us", "owe us", "owed to us", "receivable from"):
+    if has(t, "owes us", "owe us", "owed to us", "receivable from") and not aggregator:
         return _reverse_receivable()
+
+    # ---- money the aggregators still owe us, which the sheet does track
+    if aggregator and has(t, "yet to pay", "still to pay", "still owe", "owe us", "owes us",
+                          "not received", "not yet received", "outstanding", "pending",
+                          "due", "owed"):
+        return answer_aggregator_outstanding(con)
 
     # ---- spending lines the sheet does not have as their own total
     spend_word = _spend_word(t)
@@ -569,6 +629,11 @@ def _route(con, question, session=None, last_answer=None):
             return answer_overdue_cash(con)
         return answer_overdue_list(con)
 
+    # ---- "how much did we pay ramesh": a payee the bot has never heard of
+    payee = re.search(r"\b(?:pay|paid|paying)\s+([a-z][a-z]+)\b", t)
+    if payee and not vendor and not aggregator and payee.group(1) not in PAYEE_STOP:
+        return _unknown_payee(payee.group(1))
+
     # ---- "how much did <someone> pay us", with nobody recognised. Falling through
     #      here answered a different question with a confident number, which is the
     #      one thing worse than saying it does not know.
@@ -580,7 +645,8 @@ def _route(con, question, session=None, last_answer=None):
     # ---- ranking the outlets inside one channel: not a metric the bot has
     if (aggregator and has(t, "outlet", "outlets", "store", "branch")
             and has(t, "most", "best", "top", "highest", "which outlet")
-            and not has(t, "compare", "gap", "versus")):
+            and not has(t, "compare", "gap", "versus")
+            and len(_question_parts(text)) == 1):
         return _no_channel_ranking(aggregator)
 
     # ---- aggregator comparison (their bonus question)
@@ -591,6 +657,9 @@ def _route(con, question, session=None, last_answer=None):
     if aggregator and has(t, "pay", "paid", "payout", "settle", "settled", "settlement",
                           "received", "receive", "credited", "credit", "transfer",
                           "transferred", "remit", "remitted", "commission", "tds", "match"):
+        if outlet:
+            # "indira nagar zomato payout": the outlet is the whole point of the question
+            return answer_payout_for_outlet(con, aggregator, month, outlet)
         return answer_payout(con, aggregator, month)
 
     # ---- "zomato october": a named aggregator and a period, with no verb at all
@@ -602,6 +671,10 @@ def _route(con, question, session=None, last_answer=None):
     if has(t, "payout", "payouts", "settlement", "settlements", "aggregator",
            "aggregators") and not aggregator:
         return answer_payout(con, None, month)
+
+    # ---- two months named: compare them, do not answer for the first one only
+    if len(set(_months_named(t))) >= 2:
+        return answer_month_compare(con, outlet)
 
     # ---- best month
     if has(t, "month", "months") and not has(t, "outlet", "outlets", "store", "branch") \
@@ -629,6 +702,10 @@ def _route(con, question, session=None, last_answer=None):
            "account balance", "how much cash do we have", "how much money do we have"):
         return answer_bank(con, month)
 
+    # ---- "on credit" is a tender line, not a sales total
+    if has(t, "on credit", "credit sales", "sold on credit"):
+        return answer_tender(con, month, outlet)
+
     # ---- GST: collected is on the billed side, paid is not a total I have
     if has(t, "gst"):
         if has(t, "collect", "collected", "collection", "charge", "charged", "output"):
@@ -653,6 +730,11 @@ def _route(con, question, session=None, last_answer=None):
     # ---- a vendor named in the question
     if vendor and not has(t, "vendor master", "which vendors", "vendors overdue"):
         return answer_payables(con, outlet, vendor)
+
+    # ---- a share or percentage of sales: the channel split carries the share column
+    if has(t, "percentage", "percent", "share", "proportion") and has(
+            t, "sales", "revenue", "turnover", "came from", "comes from"):
+        return answer_sales_by_channel(con, month, outlet)
 
     # ---- sales by channel
     if has(t, "channel", "channels") and has(t, "sales", "revenue", "billed", "by",
@@ -804,20 +886,48 @@ SECOND_ASK_LABEL = {
     "purchases": "purchases",
     "petty": "petty cash",
     "variance": "the cash-versus-UPI gap",
+    "overdue_list": "which vendors are overdue",
+    "overdue_cash": "what paying them all would do to cash",
+    "sales_channel": "sales by channel",
+    "catering": "the catering receivable",
+    "quality": "what is wrong with the data",
+    "vendor_detail": "a named vendor's bills",
+    "no_sales_here": "an outlet with no sales rows",
+    "payout_outlet": "one outlet's payout",
 }
 
 
-def _other_parts(text, chosen_intent):
-    """The other answers this one sentence also seems to be asking for."""
-    t = norm(text)
-    found = []
-    for intent, phrases in SECOND_ASK_CUES.items():
-        if intent == chosen_intent:
-            continue
-        if any(re.search(rf"\b{re.escape(phrase)}\b", t) for phrase in phrases):
-            found.append(intent)
-    return found
+QUALIFIER = re.compile(r"^(does|is|did|was|are|were|will|can|should)\s+(it|that|this|they)\b",
+                        re.I)
 
+
+def _label(intent):
+    return SECOND_ASK_LABEL.get(intent, intent.replace("_", " "))
+
+
+def _question_parts(text):
+    """The halves of a sentence that asks two things.
+
+    Splitting and routing each half is how the bot knows a second question is in there;
+    a list of cue words missed shapes like "which vendors are overdue".
+    """
+    parts = []
+    for piece in re.split(r"\s+and\s+also\s+|\s+also\s+|\s+and\s+|\s*;\s*", text or "",
+                          flags=re.I):
+        piece = piece.strip(" ,.?")
+        if not piece or QUALIFIER.match(piece):
+            continue        # "does it match our sales" qualifies the first half
+        parts.append(piece)
+    return parts
+
+
+PAYEE_STOP = {
+    "us", "me", "them", "him", "her", "it", "this", "that", "the", "a", "an", "back",
+    "off", "up", "out", "in", "on", "for", "to", "and", "or", "all", "everyone", "anyone",
+    "vendor", "vendors", "supplier", "suppliers", "bill", "bills", "invoice", "invoices",
+    "rent", "salary", "salaries", "wages", "gst", "tax", "taxes", "card", "cash", "upi",
+    "each", "what", "which", "how", "much", "did", "do", "we", "you", "they",
+}
 
 SPEND_WORDS = ("marketing", "advertising", "ads", "salaries", "salary", "wages", "rent",
                "electricity", "power", "maintenance", "packaging", "logistics", "software",
@@ -842,6 +952,15 @@ def _no_channel_ranking(aggregator):
            "",
            f"Ask \"compare {aggregator} payouts to sales for each outlet\" and I will "
            f"answer that."]
+    return Answer("\n".join(msg), intent="refused")
+
+
+def _unknown_payee(word):
+    msg = [f"I could not tell who {word.capitalize()} is. There is no vendor by that name "
+           f"in this sheet, and a number about something else would be worse than none.",
+           "",
+           "Name a vendor from the sheet and I will answer, or ask what we owe vendors in "
+           "total."]
     return Answer("\n".join(msg), intent="refused")
 
 
