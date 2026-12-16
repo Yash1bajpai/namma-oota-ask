@@ -35,7 +35,12 @@ def render(answer: qa.Answer) -> str:
     for line in answer.text.splitlines()[1:]:
         if line.strip():
             out.append(html.escape(line))
-    if answer.columns and answer.rows:
+    if answer.columns and answer.rows and len(answer.columns) > 3:
+        # A wide table is unreadable in a phone-width monospace block: every row wraps
+        # mid-line and the totals scroll away. Wide answers become cards instead, one
+        # vendor or outlet per two short lines, bounded so the message stays readable.
+        out.append(html.escape("\n".join(_cards(answer))))
+    elif answer.columns and answer.rows:
         widths = [len(str(c)) for c in answer.columns]
         for row in answer.rows:
             for i, cell in enumerate(row):
@@ -55,6 +60,32 @@ def render(answer: qa.Answer) -> str:
     if answer.result:
         out.append("Ask <b>show working</b> to see the query behind this.")
     return "\n\n".join(out)
+
+
+CARD_MAX = 10         # cards shown before the message names the remainder
+
+
+def _cards(answer) -> list[str]:
+    """Wide tables as two-line cards: a name, then its figures on one short line."""
+    cols = [str(c) for c in answer.columns]
+    lines = []
+    for i, row in enumerate(answer.rows[:CARD_MAX], start=1):
+        cells = list(row)
+        # A leading rank column is the card's number already, so the title is the name
+        # after it: "1. 1 / Outlet Koramangala" was the shape that got this wrong.
+        if len(cells) > 1 and str(cells[0]).strip().isdigit():
+            title, rest_cols, rest_vals = cells[1], cols[2:], cells[2:]
+        else:
+            title, rest_cols, rest_vals = cells[0], cols[1:], cells[1:]
+        lines.append(f"{i}. {title}")
+        rest = [f"{col} {val}" for col, val in zip(rest_cols, rest_vals)
+                if str(val).strip() not in ("", "-")]
+        if rest:
+            lines.append("   " + " \u00b7 ".join(rest))
+    if len(answer.rows) > CARD_MAX:
+        lines.append(f"...and {len(answer.rows) - CARD_MAX} more. Ask \"top "
+                     f"{len(answer.rows)}\" with the same question to list them all.")
+    return lines
 
 
 LIMIT = 3900          # Telegram rejects anything over 4096 characters
