@@ -248,7 +248,7 @@ would look like a narrowing and not be one.
 
 ## Questions people actually type
 
-`tests/corpus.py` is 118 questions written the way people write them, not the way a
+`tests/corpus.py` is 137 questions written the way people write them, not the way a
 spec writes them: the month spelled three ways and misspelt once, outlets with a letter
 missing, "receive" and "credited" and "transfer" where the sheet says pay, a question
 with no verb at all ("zomato october"), two questions in one sentence, a forecast, a
@@ -257,9 +257,15 @@ has eight outlets.
 
 Each case records the answer it should get, what that answer must contain, and what it
 must not claim. They run as a test, so a routing change that breaks one fails the suite
-rather than turning up in a recording. All 118 pass. Where the honest answer is "this
+rather than turning up in a recording. All 137 pass. Where the honest answer is "this
 sheet cannot tell you", the corpus requires the bot to say that instead of picking the
 nearest metric that happens to match a word.
+
+A sentence that asks two things gets the first answered and the second named, because a
+half answer with no sign that half is missing is worse than a refusal: "what is our bank
+balance and which vendors are overdue" answers the balance and says the overdue list is
+a separate question. Two questions that are really one sentence, like "cash and UPI
+mismatch at Whitefield", still route whole.
 
 ## Files
 
@@ -276,7 +282,7 @@ Dockerfile          image build, database built at build time
 Procfile            web: python3 src/ingest.py && python3 src/web.py
 render.yaml         the same thing for Render
 tests/              18 reconciliation, 2 working-query, 14 routing, 4 Telegram,
-                    19 webhook, 118 adversarial questions in corpus.py
+                    19 webhook, 137 adversarial questions in corpus.py
 data/               their tabs, unedited
 ```
 
