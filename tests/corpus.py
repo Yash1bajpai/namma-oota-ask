@@ -119,8 +119,10 @@ CASES = [
 
     # ------------------------------------------------------ round two: harder
     ("how much money came in from zomato last month", ("payout",), ("Zomato",), (), "money came in = payout"),
-    ("how much is zomato yet to pay us", ("refused", "payout"), (), (), "outstanding from an aggregator"),
-    ("what did swiggy owe us at the end of october", ("refused", "payout"), (), (), "outstanding from an aggregator"),
+    ("how much is zomato yet to pay us", ("aggregator_outstanding",), ("11,18,173.11",), (),
+     "outstanding from an aggregator"),
+    ("what did swiggy owe us at the end of october", ("aggregator_outstanding",), ("Swiggy",), (),
+     "outstanding from an aggregator"),
     ("how much gst did we collect in october", ("tender",), ("GST",), (), "GST collected"),
     ("how much cash do we have", ("bank",), ("1,91,65,031.95",), (), "cash = bank balance"),
     ("what is the balance in the current account", ("bank",), ("1,91,65,031.95",), (), "bank, other phrasing"),
@@ -148,6 +150,40 @@ CASES = [
     ("tell me about indiranagar", ("sales_total", "refused"), (), (), "open-ended, one outlet"),
     ("what is wrong with the data", ("quality",), (), (), "data quality"),
     ("how many days of sales do we have", ("refused", "quality", "sales_total"), (), (), "a count of rows"),
+
+    # --------------------------------------- round three: the reviewer's own probes
+    ("indira nagar zomato payout", ("payout_outlet", "payout"), ("Indiranagar",),
+     ("0.00 reached the bank",), "an outlet and an aggregator, no month"),
+    ("which outlet did best last mnth", ("sales_rank",), ("Nov-2026",), (), "misspelt 'month'"),
+    ("how much did we spend on rent", ("refused",), ("no rent line",), ("4,55,42,119.00",),
+     "a spend line the sheet does not have"),
+    ("how much did we spend on marketing", ("refused",), ("no marketing line",),
+     ("4,55,42,119.00",), "a spend line the sheet does not have"),
+    ("how much did we pay ramesh in october", ("refused",), ("could not tell",),
+     ("1,63,75,119.00",), "a payee the bot does not know"),
+    ("sales in december", ("refused",), ("Sep, Oct and Nov",), ("4,55,42,119.00",),
+     "december, short phrasing"),
+    ("what is our bank balance and which vendors are overdue", ("bank", "overdue_list"),
+     ("also asks about",), (), "two questions in one, second half dropped"),
+    ("show me sales for october and also petty cash", ("sales_total", "petty"),
+     ("also asks about",), (), "two questions in one, second half dropped"),
+    ("how much did zomato pay us in october and which outlet did best",
+     ("payout", "sales_rank"), ("also asks about",), (), "two questions in one, third answer given"),
+
+    # -------------------------------------------- round four: the final sweep
+    ("how much cash was never deposited", ("cash_recon",), ("1,65,295.00",), (), "never deposited"),
+    ("how much commission did zomato charge us", ("payout",), ("60,96,978.67",),
+     ("0.00 reached the bank",), "no month must not print a zero in the bank"),
+    ("what percentage of sales came from swiggy", ("sales_channel",), ("Share",), (),
+     "a share of sales"),
+    ("how much did we sell on credit", ("tender",), ("On credit",), (), "credit sales"),
+    ("compare october and november sales", ("month_compare",), (), (), "two months named"),
+    ("is our data complete", ("quality",), (), (), "is the data any good"),
+    ("how many orders did we take in october", ("sales_total",), ("Orders",), (), "an order count"),
+    ("what did zomato pay in oct", ("payout",), ("24,20,192.77",), (), "month abbreviated to three letters"),
+    ("which outlet had the lowest sales last month", ("sales_rank",), ("Electronic City",), (),
+     "lowest instead of worst"),
+    ("how much money did swiggy send us in october", ("payout",), ("Swiggy",), (), "sent us = pay"),
 ]
 
 # (first question, follow-up, accepted intents, must contain, must not contain, label)
@@ -175,6 +211,15 @@ FOLLOWS = [
 ]
 
 
+def haystack(answer):
+    """Everything the reader sees: the headline, the columns and every cell."""
+    parts = [answer.text]
+    parts += [str(c) for c in answer.columns]
+    for row in answer.rows:
+        parts += [str(cell) for cell in row]
+    return " ".join(parts)
+
+
 def run():
     import metrics as m
     import qa
@@ -183,7 +228,7 @@ def run():
     rows, passed = [], 0
     for question, intents, must, must_not, label in CASES:
         answer = qa.route(con, question, qa.Session(), None)
-        text = answer.text
+        text = haystack(answer)
         ok = (answer.intent in intents and all(s in text for s in must)
               and not any(s in text for s in must_not))
         passed += bool(ok)
@@ -192,7 +237,7 @@ def run():
         session = qa.Session()
         first = qa.route(con, base, session, None)
         answer = qa.route(con, follow, session, first)
-        text = answer.text
+        text = haystack(answer)
         ok = (answer.intent in intents and all(s in text for s in must)
               and not any(s in text for s in must_not))
         passed += bool(ok)
