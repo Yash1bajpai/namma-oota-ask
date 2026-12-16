@@ -238,6 +238,14 @@ period, an outlet, a channel or a vendor, then calls one metric. That is a delib
 choice over an LLM over SQL: the numbers have to match the sheet first, and a router can
 be read, tested and defended line by line.
 
+Follow-ups narrow rather than repeat. "And for Indiranagar?" after a Zomato payout
+answer comes back with that outlet's own share of the settlements, on the same basis as
+the chain figure, so the eight outlets add up to it to the paisa. Naming an outlet, a
+channel or a month is honoured the same way. Where a figure has no such split in the
+sheet (cash never reaching the bank, settlement gaps), the bot says so plainly instead
+of handing back the whole-chain number as if it were the outlet's, because that answer
+would look like a narrowing and not be one.
+
 ## Files
 
 ```
