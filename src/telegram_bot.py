@@ -29,12 +29,44 @@ SESSIONS: dict[int, qa.Session] = {}
 LAST: dict[int, qa.Answer] = {}
 
 
+def _segments(text):
+    """Split answer text into plain parts and fenced code parts.
+
+    SQL goes inside a fence so it renders as a code block: in plain text Telegram
+    auto-links "o.name" (".name" is a real TLD) and wraps the query mid-line, which
+    breaks the one thing the feature exists for, a query you can copy and run.
+    """
+    parts, buf, in_code = [], [], False
+    for line in text.splitlines():
+        if line.strip().startswith("```"):
+            if in_code:
+                parts.append(("code", "\n".join(buf)))
+            elif buf:
+                parts.append(("text", "\n".join(buf)))
+            buf, in_code = [], not in_code
+            continue
+        buf.append(line)
+    if buf:
+        parts.append(("code" if in_code else "text", "\n".join(buf)))
+    return parts
+
+
 def render(answer: qa.Answer) -> str:
-    """Telegram has no tables, so the table goes in a monospace block."""
-    out = [f"<b>{html.escape(answer.text.splitlines()[0])}</b>"]
-    for line in answer.text.splitlines()[1:]:
-        if line.strip():
-            out.append(html.escape(line))
+    """Telegram has no tables, so tables and SQL go in monospace blocks."""
+    out, headline_done = [], False
+    for kind, body in _segments(answer.text):
+        if kind == "code":
+            out.append("<pre>" + html.escape(body) + "</pre>")
+            continue
+        lines = [l for l in body.splitlines() if l.strip()]
+        if not lines:
+            continue
+        if not headline_done:
+            out.append(f"<b>{html.escape(lines[0])}</b>")
+            headline_done = True
+            lines = lines[1:]
+        if lines:
+            out.append("\n".join(html.escape(l) for l in lines))
     if answer.columns and answer.rows and len(answer.columns) > 3:
         # A wide table is unreadable in a phone-width monospace block: every row wraps
         # mid-line and the totals scroll away. Wide answers become cards instead, one
