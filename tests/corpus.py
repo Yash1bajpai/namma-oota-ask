@@ -290,8 +290,8 @@ FOLLOWS = [
      ("payout_outlet",), ("Whitefield",), (), "another outlet after a per-outlet payout"),
     ("Which outlet did best last month?", "koramangla sales", ("sales_total",),
      ("Koramangala",), (), "a misspelt outlet and a topic in one short message"),
-    ("what is the bank balance", "show working", ("working",), ("Also run",), (),
-     "show working prints every query behind the answer"),
+    ("what is the bank balance", "show working", ("working",), ("Query 2 of 2", "```sql"), (),
+     "show working prints every query behind the answer, in a copyable block"),
 ]
 
 
