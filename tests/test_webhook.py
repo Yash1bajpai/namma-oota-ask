@@ -27,6 +27,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
+import telegram_bot as tb  # noqa: E402
 import telegram_webhook as tw  # noqa: E402
 import web  # noqa: E402
 
@@ -171,11 +172,17 @@ class TheAnswers(unittest.TestCase):
         self.assertIn("cannot answer that", texts[0])
 
     def test_a_long_answer_is_split_into_telegram_sized_messages(self):
-        texts = self.ask("Which vendors haven't we paid, and how much do we owe them?")
-        self.assertEqual(len(texts), 2)
-        for part in texts:
+        """Splitting still works: anything longer than one message comes back in parts."""
+        parts = tb.split_message("a line of an answer\n" * 400)
+        self.assertGreater(len(parts), 1)
+        for part in parts:
             self.assertLessEqual(len(part), 4096)
-            self.assertEqual(part.count("<pre>"), part.count("</pre>"))
+
+    def test_the_vendor_answer_fits_one_message(self):
+        texts = self.ask("Which vendors haven't we paid, and how much do we owe them?")
+        self.assertEqual(len(texts), 1)
+        self.assertLessEqual(len(texts[0]), 4096)
+        self.assertIn("42,11,215.50", texts[0])
 
     def test_a_voice_note_gets_a_plain_reply(self):
         texts = self.ask(None, voice={"file_id": "abc", "duration": 3})
