@@ -51,21 +51,29 @@ class TelegramDelivery(unittest.TestCase):
                 self.assertEqual(part.count("<b>"), part.count("</b>"), question)
                 self.assertEqual(part.count("<i>"), part.count("</i>"), question)
 
-    def test_nothing_is_lost_in_the_split(self):
-        """Every table cell must survive the split, in order."""
+    def test_nothing_printed_is_lost_in_the_split(self):
+        """Whatever the message shows must survive the split, in order."""
         for question, answer, text in self.answers:
-            joined = "\\n".join(tb.split_message(text))
-            for row in answer.rows:
+            joined = "\n".join(tb.split_message(text))
+            for row in answer.rows[:tb.CARD_MAX]:
                 for cell in row:
                     if str(cell):
-                        # the renderer escapes the cell for HTML, so compare like with like
                         self.assertIn(html.escape(str(cell)), joined,
                                       f"{question}: lost {cell}")
 
-    def test_the_vendor_list_needs_two_messages(self):
+    def test_the_vendor_list_fits_one_message_and_names_the_rest(self):
+        """The list is bounded so it reads on a phone, and it says what is left."""
+        _, answer, text = self.answers[1]
+        self.assertLessEqual(len(text), 4096)
+        self.assertEqual(len(tb.split_message(text)), 1)
+        self.assertIn(f"and {len(answer.rows) - tb.CARD_MAX} more", text)
+        self.assertIn("top 41", text)
+        self.assertGreater(len(answer.rows), tb.CARD_MAX)
+
+    def test_a_wide_table_becomes_cards_not_a_monospace_block(self):
         _, _, text = self.answers[1]
-        self.assertGreater(len(text), 4096)
-        self.assertEqual(len(tb.split_message(text)), 2)
+        self.assertNotIn("<pre>", text)
+        self.assertIn("1. ", text)
 
 
 if __name__ == "__main__":
