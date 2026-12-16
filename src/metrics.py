@@ -484,6 +484,28 @@ def payout_for_outlet(con, aggregator="Zomato", month="Oct-2026", outlet=""):
 # -------------------------------------------------------------- payables
 
 
+def pos_net_sales(con, channel=None, month=None, outlet=None):
+    """Our own POS net sales for a channel, month and outlet, as one runnable query.
+
+    This is the figure the "does it match our sales" half of the brief's first question
+    needs, and it is only comparable with the aggregator's *net order value*: both are
+    the money customers paid, before commission, GST, ads, penalties and TDS.
+    """
+    where, params = [], []
+    if channel:
+        where.append("channel = ?"); params.append(channel)
+    if month:
+        where.append("month = ?"); params.append(month)
+    if outlet:
+        where.append("outlet = ?"); params.append(outlet)
+    sql = """SELECT COALESCE(SUM(net_sales),0) AS pos_net_sales, COUNT(*) AS outlet_days
+             FROM daily_sales"""
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    row = q(con, sql, tuple(params))[0]
+    return row["pos_net_sales"] or 0.0, row["outlet_days"] or 0, sql, tuple(params)
+
+
 def payables(con, outlet=None, overdue_only=False):
     where, params = ["balance_due > 0.01"], []
     if outlet:
@@ -506,17 +528,20 @@ def payables(con, outlet=None, overdue_only=False):
     rows = q(con, sql, p)
     total = rows[0]["total_all"] if rows else 0.0
     overdue = rows[0]["total_overdue"] if rows else 0.0
-    out = [(r["vendor"], r["vendor_id"], inr(r["outstanding"]), inr(r["overdue"]),
+    # No vendor ID column: on a phone it pushed every row onto two lines and scrolled
+    # the totals off the screen. The name and the two figures are what a reader needs.
+    out = [(r["vendor"], inr(r["outstanding"]), inr(r["overdue"]),
             r["oldest_due"] or "-") for r in rows]
     return Result(
         headline=(f"{outlet + ': ' if outlet else ''}Vendors unpaid as at 30 Nov 2026: "
                   f"{len(rows)} vendors, INR {inr(total)} outstanding, "
                   f"INR {inr(overdue)} already overdue"),
-        columns=["Vendor", "ID", "Outstanding", "Of which overdue", "Oldest due"],
+        columns=["Vendor", "Outstanding", "Overdue", "Oldest due"],
         rows=out, sql=sql, params=p,
-        notes=["Every vendor with a balance is listed, not a top-N. A balance of one "
-               "paisa or less is treated as settled, because that is the smallest unit "
-               "the sheet records."])
+        notes=["The message shows the ten largest and says how many are left; ask "
+               "\"top 41 vendors we owe\" for the whole list. A balance of one paisa or "
+               "less is treated as settled, because that is the smallest unit the sheet "
+               "records."])
 
 
 def overdue_vendors(con):
