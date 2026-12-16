@@ -40,7 +40,13 @@ def q(con, sql, params=()):
 
 
 def inr(x):
-    """Indian digit grouping: 12,34,567.89"""
+    """Indian digit grouping: 12,34,567.89
+
+    A NULL aggregate (SUM over no rows) is "-" rather than a crash: an empty set is a
+    fact about the filter, not a reason to raise.
+    """
+    if x is None:
+        return "-"
     neg = x < 0
     s = f"{abs(x):.2f}"
     whole, frac = s.split(".")
@@ -109,7 +115,8 @@ def order_count(con, month=None, outlet=None, channel=None):
     if channel:
         where.append("channel = ?"); params.append(channel)
     clause = ("WHERE " + " AND ".join(where)) if where else ""
-    sql = f"""SELECT COUNT(*) AS days, SUM(orders) AS orders, SUM(net_sales) AS net_sales
+    sql = f"""SELECT COUNT(DISTINCT outlet_code || '|' || date) AS days, COUNT(*) AS rows,
+                     SUM(orders) AS orders, SUM(net_sales) AS net_sales
               FROM daily_sales {clause}"""
     r = q(con, sql, params)[0]
     label = " ".join(part for part in [outlet, channel, month or "Sep-Nov 2026"] if part)
@@ -120,12 +127,13 @@ def order_count(con, month=None, outlet=None, channel=None):
         headline=f"Orders, {label}: {orders:,} across {r['days']:,} outlet-days",
         columns=["Line", "Value"],
         rows=[("Outlet-days with sales", f"{r['days']:,}"),
+              ("Sales rows behind that", f"{r['rows']:,}"),
               ("Orders", f"{orders:,}"),
               ("Net sales", inr(net)),
               ("Average order value", inr(average))],
         sql=sql, params=tuple(params),
-        notes=["An outlet-day is one outlet on one day: the sheet has a row per outlet, "
-               "channel and day, so this counts the rows that had sales on them."])
+        notes=["An outlet-day is one outlet on one day. The sheet holds a row per outlet, "
+               "channel and day, so one outlet-day can be several rows."])
 
 
 def sales_by_outlet(con, month=None, order="desc"):
@@ -186,6 +194,13 @@ def tender_split(con, month=None, outlet=None):
                      ROUND(SUM(cash + upi + card + on_credit),2) AS tendered
               FROM daily_sales {clause}"""
     r = q(con, sql, params)[0]
+    if not r["gross"] and not r["billed"]:
+        return Result(
+            headline=(f"No sales rows for {outlet or month or 'that filter'}: nothing was "
+                      f"rung up there, so there is no payment mix to split"),
+            columns=["Line", "INR", "Basis"], rows=[], sql=sql, params=tuple(params),
+            notes=["The Central Kitchen and the Staff Canteen are cost centres in this "
+                   "sheet: they buy, they do not sell."])
     rows = [
         ("Gross sales", inr(r["gross"]), "before discounts"),
         ("Less discounts", inr(-r["discounts"]), ""),
@@ -633,6 +648,10 @@ def cash_upi_variance(con, outlet=None):
                      SUM(CASE WHEN ABS(net_diff) >= 1000 THEN 1 ELSE 0 END) AS big_days
               FROM cash_upi_variance {clause}"""
     r = q(con, sql, params)[0]
+    if not r["days"]:
+        return Result(headline=f"No cash-UPI variance rows for {outlet or 'that filter'}",
+                      columns=["Date", "Outlet", "Net difference", "Cashier remark"],
+                      rows=[], sql=sql, params=tuple(params))
     worst_sql = f"""SELECT date, outlet, net_diff, remarks FROM cash_upi_variance {clause}
                     ORDER BY ABS(net_diff) DESC LIMIT 5"""
     worst = q(con, worst_sql, params)
@@ -656,6 +675,10 @@ def petty_cash(con, month=None, outlet=None):
                      SUM(CASE WHEN bill_available='No' THEN amount ELSE 0 END) AS no_bill
               FROM petty_cash {clause}"""
     r = q(con, sql, params)[0]
+    if not r["entries"]:
+        return Result(headline=f"No petty cash entries for {outlet or month or 'that filter'}",
+                      columns=["Item", "Amount", "Entries"], rows=[], sql=sql,
+                      params=tuple(params))
     items_sql = f"""SELECT item, SUM(amount) AS amount, COUNT(*) AS n FROM petty_cash {clause}
                     GROUP BY item ORDER BY amount DESC LIMIT 6"""
     items = q(con, items_sql, params)
