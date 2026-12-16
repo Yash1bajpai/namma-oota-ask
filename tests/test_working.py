@@ -108,5 +108,35 @@ class WorkingSQL(unittest.TestCase):
                         self.con.execute(sql).fetchall()
 
 
+class ShowWorking(unittest.TestCase):
+    """The printed working has to carry every query the answer used, not just the first."""
+
+    @classmethod
+    def setUpClass(cls):
+        import qa
+        cls.qa = qa
+        cls.con = m.connect()
+
+    def test_every_query_is_printed(self):
+        cases = [
+            ("what is the bank balance", m.bank_summary(self.con)),
+            ("how much did we pay vendors in October", m.vendor_payments(self.con, "Oct-2026")),
+            ("petty cash in October", m.petty_cash(self.con, "Oct-2026")),
+            ("cash variance at Whitefield", m.cash_upi_variance(self.con, "Whitefield")),
+            ("which vendors are overdue and what happens to cash if we pay them all this week",
+             m.overdue_cash_impact(self.con)),
+        ]
+        for question, res in cases:
+            if not res.extra_sql:
+                continue
+            answer = self.qa.Answer(res.headline, res.columns, res.rows, res, "x", {})
+            text = self.qa.answer_working(self.qa.Session(), answer).text
+            with self.subTest(question=question):
+                self.assertIn(res.sql.strip()[:60], text)
+                for sql in res.extra_sql:
+                    self.assertIn(sql.strip()[:60], text,
+                                  f"{question}: a query behind this answer is not printed")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
