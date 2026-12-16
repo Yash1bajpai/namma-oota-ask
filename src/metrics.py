@@ -169,7 +169,8 @@ def sales_by_channel(con, month=None, outlet=None):
     total = sum(r["net_sales"] for r in rows)
     out = [(r["channel"], inr(r["net_sales"]), f"{100*r['net_sales']/total:.1f}%",
             f"{r['orders']:,}") for r in rows]
-    return Result(headline=f"Net sales by channel, {month or 'Sep-Nov 2026'}",
+    return Result(headline=(f"{outlet + ': net sales' if outlet else 'Net sales'} by "
+                            f"channel, {month or 'Sep-Nov 2026'}"),
                   columns=["Channel", "Net sales", "Share", "Orders"], rows=out,
                   sql=sql, params=tuple(params))
 
@@ -513,8 +514,9 @@ def payables(con, outlet=None, overdue_only=False):
                   f"INR {inr(overdue)} already overdue"),
         columns=["Vendor", "ID", "Outstanding", "Of which overdue", "Oldest due"],
         rows=out, sql=sql, params=p,
-        notes=["Every vendor with a balance is listed, not a top-N. A balance under "
-               "one rupee is treated as settled."])
+        notes=["Every vendor with a balance is listed, not a top-N. A balance of one "
+               "paisa or less is treated as settled, because that is the smallest unit "
+               "the sheet records."])
 
 
 def overdue_vendors(con):
@@ -566,6 +568,15 @@ def vendor_detail(con, vendor_id):
     rows = q(con, sql, (vendor_id,))
     name = q(con, "SELECT name FROM vendors WHERE vendor_id = ?", (vendor_id,))
     total = rows[0]["total_due"] if rows else 0.0
+    if not rows:
+        name_text = name[0]["name"] if name else vendor_id
+        return Result(
+            headline=(f"{name_text} is in the vendor master but has no bills in this "
+                      f"sheet, so there is no balance to report"),
+            columns=["Bill", "Date", "Bill to", "Total", "Paid", "Balance", "Due", "Status"],
+            rows=[], sql=sql, params=(vendor_id,),
+            notes=["A zero here would mean the vendor is settled. There is nothing to "
+                   "settle: no bill in this sheet is addressed to them."])
     out = [(r["invoice_no"], r["invoice_date"], r["bill_to"], inr(r["invoice_total"]),
             inr(r["amount_paid"]), inr(r["balance_due"]), r["due_date"], r["status"])
            for r in rows]
@@ -787,10 +798,12 @@ def vendor_payments(con, month=None):
         extra_sql=[total_sql, bills_sql])
 
 
-def purchases_by_location(con, location=None):
+def purchases_by_location(con, location=None, month=None):
     where, params = [], []
     if location:
         where.append("bill_to = ?"); params.append(location)
+    if month:
+        where.append("substr(invoice_date,1,7) = ?"); params.append(_ym(month))
     clause = ("WHERE " + " AND ".join(where)) if where else ""
     sql = f"""SELECT bill_to, COUNT(*) AS invoices,
                      ROUND(SUM(invoice_total),2) AS invoiced,
@@ -804,8 +817,13 @@ def purchases_by_location(con, location=None):
     out.append(("Total", sum(r["invoices"] for r in rows),
                 inr(sum(r["invoiced"] for r in rows)), inr(sum(r["paid"] for r in rows)),
                 inr(sum(r["due"] for r in rows))))
+    where_text = "Purchases"
+    if location:
+        where_text += f" for {location}"
+    if month:
+        where_text += f" in {month}"
     return Result(
-        headline=(f"{location + ': ' if location else 'Purchases by location: '}"
+        headline=(f"{where_text}: "
                   f"INR {inr(sum(r['invoiced'] for r in rows))} "
                   f"across {sum(r['invoices'] for r in rows)} bills"),
         columns=["Bill to", "Bills", "Invoiced", "Paid", "Balance"], rows=out,
