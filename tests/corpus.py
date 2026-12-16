@@ -210,6 +210,9 @@ CASES = [
     ("how much did we sell in the last 3 months", ("sales_total",), ("4,55,42,119.00",),
      ("top 3 of",), "a period, not a row count"),
     # ------------------- round six: Qwen's pass, every item reproduced by the reviewer
+    ("How much did Zomato pay us in October, and does it match our sales?", ("payout",),
+     ("24,20,192.77", "28,83,611.00", "Does it match our sales"), (),
+     "the brief's first question, answered whole"),
     ("how much did we spend on dairy", ("refused",), ("category", "Dairy"), ("0.00 outstanding",),
      "a category word is not a vendor name"),
     ("what did we buy in october", ("purchases",), ("Oct-2026",), ("1,63,75,119.00",),
