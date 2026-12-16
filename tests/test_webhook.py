@@ -154,6 +154,16 @@ class TheAnswers(unittest.TestCase):
         texts = self.ask("and for Indiranagar?", update_id=2)
         self.assertIn("Net sales for Indiranagar Nov-2026: INR 23,48,949.00", texts[0])
 
+    def test_the_live_failure_sequence_through_the_adapter(self):
+        """Exactly what his recording showed on 16 Dec: a Zomato payout question, then
+        "and for Indiranagar?" over the webhook. The second answer must be the outlet's
+        own slice, not the chain-wide answer again."""
+        self.ask("How much did Zomato pay us in October, and does it match our sales?")
+        texts = self.ask("and for Indiranagar?", update_id=2)
+        self.assertIn("3,53,972.64", texts[0])
+        self.assertIn("14.6% of the chain", texts[0])
+        self.assertNotIn("40 settlements", texts[0])
+
     def test_a_follow_up_in_a_different_chat_gets_no_free_context(self):
         """Memory is per chat: a stranger's bare follow-up must not inherit anyone's."""
         self.ask("Which outlet did best last month?")
