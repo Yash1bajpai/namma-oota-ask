@@ -538,10 +538,8 @@ def payables(con, outlet=None, overdue_only=False):
                   f"INR {inr(overdue)} already overdue"),
         columns=["Vendor", "Outstanding", "Overdue", "Oldest due"],
         rows=out, sql=sql, params=p,
-        notes=["The message shows the ten largest and says how many are left; ask "
-               "\"top 41 vendors we owe\" for the whole list. A balance of one paisa or "
-               "less is treated as settled, because that is the smallest unit the sheet "
-               "records."])
+        notes=["A balance of one paisa or less is treated as settled, because that is "
+               "the smallest unit the sheet records."])
 
 
 def overdue_vendors(con):
