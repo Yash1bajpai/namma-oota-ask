@@ -217,7 +217,10 @@ class Routing(unittest.TestCase):
             "sales per seat": "per_seat",
             "how much did we pay vendors in October": "vendor_payments",
             "which vendors haven't we paid": "payables",
-            "how much did we pay Malnad in October": "vendor_detail",
+            # the bills carry a bill date and a due date, never a payment date, so a
+            # payment cannot be tied to a month: this used to assert the all-months
+            # balance and so locked the wrong answer in.
+            "how much did we pay Malnad in October": "refused",
             "central kitchen sales in October": "no_sales_here",
             "catering outstanding": "catering",
         }
