@@ -240,8 +240,9 @@ same money.
    balance. That is the same rule that reproduces their ageing buckets.
 5. Catering receivable = catering invoiced minus NEFT receipts from clients in the bank.
    Aggregator credits are excluded from that sum.
-6. Voice notes are not supported. The brief mentions them; transcription would need a
-   paid API, so the bot answers text only and says so when a voice note arrives.
+6. Voice notes and phone calls are not supported. The brief mentions both; transcription
+   and telephony would each need a paid API, so the bot answers text only, and when a
+   voice note arrives it says so rather than guessing at the words.
 
 ## What it answers
 
@@ -294,7 +295,7 @@ would look like a narrowing and not be one.
 
 ## Questions people actually type
 
-`tests/corpus.py` is 141 questions written the way people write them, not the way a
+`tests/corpus.py` is 154 questions written the way people write them, not the way a
 spec writes them: the month spelled three ways and misspelt once, outlets with a letter
 missing, "receive" and "credited" and "transfer" where the sheet says pay, a question
 with no verb at all ("zomato october"), two questions in one sentence, a forecast, a
@@ -303,7 +304,7 @@ has eight outlets.
 
 Each case records the answer it should get, what that answer must contain, and what it
 must not claim. They run as a test, so a routing change that breaks one fails the suite
-rather than turning up in a recording. All 141 pass. Where the honest answer is "this
+rather than turning up in a recording. All 154 pass. Where the honest answer is "this
 sheet cannot tell you", the corpus requires the bot to say that instead of picking the
 nearest metric that happens to match a word.
 
@@ -328,18 +329,26 @@ Dockerfile          image build, database built at build time
 Procfile            web: python3 src/ingest.py && python3 src/web.py
 render.yaml         the same thing for Render
 tests/              18 reconciliation, 2 working-query, 14 routing, 4 Telegram,
-                    19 webhook, 141 adversarial questions in corpus.py
+                    19 webhook, 154 adversarial questions in corpus.py
 data/               their tabs, unedited
 ```
 
 ## How AI tools were used
 
-Built with an AI coding agent. The split that mattered: the agent wrote the loader, the
-metric layer, the router and the tests; every metric was then checked against the
-client's own Summary tab before it was allowed into an answer, and the checks are in the
-repo so they can be re-run rather than taken on trust. The reconciliation test came
-first, not last - the question engine was only built once the numbers matched to the
-paisa.
+Built with an AI coding agent - Instinct, the assistant I use every day - working in the
+editor and the terminal. The split that mattered: the agent wrote the loader, the metric
+layer, the router and the tests; every metric was then checked against the client's own
+Summary tab before it was allowed into an answer, and the checks are in the repo so they
+can be re-run rather than taken on trust. The reconciliation test came first, not last -
+the question engine was only built once the numbers matched to the paisa.
+
+The same tools were then pointed at the finished build as reviewers rather than helpers.
+Gemini and Qwen were each given the repo and asked to break it with questions a real
+person would type. That pass found nine real defects, including a crash on a question
+about the Central Kitchen and a headline that contradicted the table printed under it.
+All nine are fixed, each has a case in `tests/corpus.py` that fails without the fix, and
+the corpus passes in full. Writing the code with a model is the easy half; the hostile
+review is what made the answers worth trusting.
 
 ## What I would do next
 
