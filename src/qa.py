@@ -11,6 +11,7 @@ Follow-ups work because each chat keeps the last intent and its filters, so
 """
 from __future__ import annotations
 
+import difflib
 import re
 from dataclasses import dataclass, field
 
@@ -77,6 +78,29 @@ def norm(text):
     return re.sub(r"\s+", " ", s).strip()
 
 
+FUZZY_TYPO = 0.82      # close enough that this is the name, misspelt
+
+
+def _closest_name(tokens, phrases, min_len=4):
+    """(phrase, score) of the closest single-word known name to any word typed.
+
+    A misspelt entity used to resolve to nothing, and the question then fell through
+    to whatever metric matched a later keyword. "zamato ... and does it match our
+    sales?" answered net sales. A name this close is the name.
+    """
+    best_phrase, best_score = None, 0.0
+    for token in tokens:
+        if len(token) < min_len:
+            continue
+        for phrase in phrases:
+            if " " in phrase:
+                continue
+            score = difflib.SequenceMatcher(None, token, phrase).ratio()
+            if score > best_score:
+                best_phrase, best_score = phrase, score
+    return best_phrase, best_score
+
+
 def find_month(text):
     t = norm(text)
     if re.search(r"\blast month\b|\bprevious month\b", t):
@@ -96,7 +120,10 @@ def find_outlet(text):
         if re.search(rf"\b{re.escape(phrase)}\b", t):
             if best is None or len(phrase) > len(best[0]):
                 best = (phrase, outlet)
-    return best[1] if best else None
+    if best:
+        return best[1]
+    phrase, score = _closest_name(t.split(), OUTLET_WORDS)
+    return OUTLET_WORDS[phrase] if phrase and score >= FUZZY_TYPO else None
 
 
 def find_channel(text):
@@ -104,7 +131,8 @@ def find_channel(text):
     for phrase in sorted(CHANNELS, key=len, reverse=True):
         if re.search(rf"\b{re.escape(phrase)}\b", t):
             return CHANNELS[phrase]
-    return None
+    phrase, score = _closest_name(t.split(), CHANNELS)
+    return CHANNELS[phrase] if phrase and score >= FUZZY_TYPO else None
 
 
 def find_vendor(con, text):
@@ -257,7 +285,11 @@ def answer_payout_for_outlet(con, aggregator="Zomato", month="Oct-2026", outlet=
                   {"aggregator": aggregator, "month": month, "outlet": outlet})
 
 
-def answer_payout_vs_sales(con, aggregator="Zomato", month="Oct-2026"):
+def answer_payout_vs_sales(con, aggregator="Zomato", month="Oct-2026", outlet=None):
+    if outlet:
+        res = m.payout_vs_sales_for_outlet(con, aggregator, month, outlet)
+        return Answer(res.headline, res.columns, res.rows, res, "payout_vs_sales",
+                      {"aggregator": aggregator, "month": month, "outlet": outlet})
     res = m.payout_vs_sales_by_outlet(con, aggregator, month)
     return Answer(res.headline, res.columns, res.rows, res, "payout_vs_sales",
                   {"aggregator": aggregator, "month": month})
@@ -357,6 +389,13 @@ def route(con, question, session=None, last_answer=None):
                                                     "cannot_narrow"):
         session.last_intent = answer.intent
         session.last_params = {k: v for k, v in answer.params.items() if k != "notes"}
+    if answer.intent not in ("help", "working", "refused", "cannot_narrow"):
+        others = _other_parts(question, answer.intent)
+        if others:
+            said = SECOND_ASK_LABEL.get(answer.intent, "one part of it")
+            missed = " and ".join(SECOND_ASK_LABEL[o] for o in others[:2])
+            answer.text += (f"\n\nThat sentence also asks about {missed}, and I answered "
+                            f"{said}. Ask the other one on its own and I will answer it.")
     return answer
 
 
@@ -392,8 +431,16 @@ def _route(con, question, session=None, last_answer=None):
             params["outlet"] = outlet
             asked["outlet"] = outlet
         if aggregator:
-            params["aggregator"] = aggregator
-            asked["aggregator"] = aggregator
+            # Naming Swiggy is an aggregator filter on a payout question and a channel
+            # filter on a sales one. Sending it as the wrong key would either be dropped
+            # silently or refused as unsupported, so pick the key that intent can use.
+            accepts = RERUN_ACCEPTS.get(session.last_intent, set())
+            if "channel" in accepts and "aggregator" not in accepts:
+                params["channel"] = aggregator
+                asked["channel"] = aggregator
+            else:
+                params["aggregator"] = aggregator
+                asked["aggregator"] = aggregator
         if params != session.last_params:
             return _rerun(con, session.last_intent, params, asked, last_answer)
         if has(t, "match", "compare", "same", "again", "explain", "more"):
@@ -459,6 +506,14 @@ def _route(con, question, session=None, last_answer=None):
         if has(t, "cash", "this week", "pay them"):
             return answer_overdue_cash(con)
         return answer_overdue_list(con)
+
+    # ---- "how much did <someone> pay us", with nobody recognised. Falling through
+    #      here answered a different question with a confident number, which is the
+    #      one thing worse than saying it does not know.
+    if (has(t, "pay us", "paid us") and not aggregator and not vendor
+            and not has(t, "aggregator", "aggregators", "payout", "payouts",
+                        "settlement", "settlements")):
+        return _unknown_payer()
 
     # ---- aggregator comparison (their bonus question)
     if aggregator and has(t, "compare", "gap", "each outlet", "per outlet", "outlet"):
@@ -535,7 +590,7 @@ RERUN_ACCEPTS = {
     "sales_rank": {"month", "outlet"},
     "payout": {"aggregator", "month"},
     "payout_outlet": {"aggregator", "month"},
-    "payout_vs_sales": {"aggregator", "month"},
+    "payout_vs_sales": {"aggregator", "month", "outlet"},
     "payables": {"outlet"},
     "tender": {"month", "outlet"},
     "variance": {"outlet"},
@@ -604,7 +659,8 @@ def _rerun(con, intent, params, asked=None, last_answer=None):
                                         params.get("outlet") or "")
     if intent == "payout_vs_sales":
         return answer_payout_vs_sales(con, params.get("aggregator") or "Zomato",
-                                      params.get("month") or "Oct-2026")
+                                      params.get("month") or "Oct-2026",
+                                      params.get("outlet"))
     if intent == "payables":
         return answer_payables(con, params.get("outlet"))
     if intent == "tender":
@@ -630,6 +686,60 @@ def _rerun(con, intent, params, asked=None, last_answer=None):
     if intent == "bank":
         return answer_bank(con, params.get("month"))
     return answer_help()
+
+
+# Phrases that each point at a different answer. Used only to notice that one sentence
+# asks two things: the router answers one, and says which one it left alone rather than
+# dropping it silently.
+SECOND_ASK_CUES = {
+    "bank": ("bank balance", "in the bank"),
+    "cash_recon": ("never reached the bank", "cash reconciliation"),
+    "settlements": ("settlement shortfall", "card settlement", "merchant fee"),
+    "payables": ("do we owe", "haven't we paid", "unpaid vendors", "outstanding"),
+    "vendor_payments": ("pay vendors", "paid vendors", "vendor payments"),
+    "sales_rank": ("best outlet", "worst outlet", "outlet did best"),
+    "sales_total": ("how much did we sell", "net sales"),
+    "payout": ("pay us", "payout", "settlement"),
+    "purchases": ("purchases", "bought"),
+    "petty": ("petty cash",),
+    "variance": ("upi mismatch", "cash and upi"),
+}
+
+SECOND_ASK_LABEL = {
+    "bank": "the bank balance",
+    "cash_recon": "the cash that never reached the bank",
+    "settlements": "the card settlement gap",
+    "payables": "what we owe vendors",
+    "vendor_payments": "what we paid vendors",
+    "sales_rank": "which outlet did best",
+    "sales_total": "net sales",
+    "payout": "the aggregator payout",
+    "purchases": "purchases",
+    "petty": "petty cash",
+    "variance": "the cash-versus-UPI gap",
+}
+
+
+def _other_parts(text, chosen_intent):
+    """The other answers this one sentence also seems to be asking for."""
+    t = norm(text)
+    found = []
+    for intent, phrases in SECOND_ASK_CUES.items():
+        if intent == chosen_intent:
+            continue
+        if any(re.search(rf"\b{re.escape(phrase)}\b", t) for phrase in phrases):
+            found.append(intent)
+    return found
+
+
+def _unknown_payer():
+    msg = ["I could not tell who you mean by the payer, and a number about something "
+           "else would be worse than no number.",
+           "",
+           "This sheet has two aggregators, Swiggy and Zomato, and catering clients who "
+           "pay on invoice. Name one and I will answer for it: \"how much did Zomato pay "
+           "us in October, and does it match our sales?\""]
+    return Answer("\n".join(msg), intent="refused")
 
 
 def _forecast_refusal():
