@@ -307,6 +307,12 @@ def answer_payout(con, aggregator=None, month=None):
                   "payout", {"aggregator": aggregator, "month": month})
 
 
+def answer_orders(con, month=None, outlet=None, channel=None):
+    res = m.order_count(con, month, outlet, channel)
+    return Answer(res.headline, res.columns, res.rows, res, "orders",
+                  {"month": month, "outlet": outlet, "channel": channel})
+
+
 def answer_aggregator_outstanding(con):
     res = m.aggregator_outstanding(con)
     return Answer(res.headline, res.columns, res.rows, res, "aggregator_outstanding", {})
@@ -593,6 +599,10 @@ def _route(con, question, session=None, last_answer=None):
     if has(t, "owes us", "owe us", "owed to us", "receivable from") and not aggregator:
         return _reverse_receivable()
 
+    # ---- how many orders, which is a count, not a sales total
+    if has(t, "order", "orders") and has(t, "how many", "number of", "count", "total", "many"):
+        return answer_orders(con, month, outlet, channel)
+
     # ---- money the aggregators still owe us, which the sheet does track
     if aggregator and has(t, "yet to pay", "still to pay", "still owe", "owe us", "owes us",
                           "not received", "not yet received", "outstanding", "pending",
@@ -756,6 +766,7 @@ def _route(con, question, session=None, last_answer=None):
 RERUN_ACCEPTS = {
     "sales_total": {"month", "outlet", "channel"},
     "sales_channel": {"month", "outlet"},
+    "orders": {"month", "outlet", "channel"},
     "sales_rank": {"month", "outlet", "worst"},
     "payout": {"aggregator", "month"},
     "payout_outlet": {"aggregator", "month"},
@@ -814,6 +825,9 @@ def _rerun(con, intent, params, asked=None, last_answer=None):
         return _cannot_narrow(intent, unhonoured, last_answer)
     if intent == "sales_total":
         return answer_sales(con, params.get("month"), params.get("outlet"), params.get("channel"))
+    if intent == "orders":
+        return answer_orders(con, params.get("month"), params.get("outlet"),
+                             params.get("channel"))
     if intent == "sales_channel":
         return answer_sales(con, params.get("month"), params.get("outlet"), None)
     if intent == "sales_rank":
@@ -894,6 +908,7 @@ SECOND_ASK_LABEL = {
     "vendor_detail": "a named vendor's bills",
     "no_sales_here": "an outlet with no sales rows",
     "payout_outlet": "one outlet's payout",
+    "orders": "how many orders",
 }
 
 
