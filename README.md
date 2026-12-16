@@ -171,7 +171,7 @@ Worked example - "how much did Zomato pay us in October":
 
 ```
 payouts WHERE aggregator = 'Zomato' AND payout_date LIKE '2026-10%'
-        -> SUM(payout_expected) = 24,20,192.77  across 16 settlement rows
+        -> SUM(payout_expected) = 24,20,192.77  across 40 settlement rows
 bank_statement WHERE category = 'aggregator_receipt' AND party = 'Zomato'
              AND txn_date LIKE '2026-10%'
         -> SUM(deposit) = 23,00,066.65
@@ -201,7 +201,7 @@ all passing.
 | Catering receivable | 14,20,172.60 |
 | Aggregator payouts not yet received | 11,18,173.11 |
 | Aggregator short receipts | 15,710.00 |
-| Every settlement has exactly one bank match | 208 of 208 |
+| Every settlement has exactly one settlement-to-bank classification (paid, never paid, arrived short) | 208 of 208 |
 | Bank closing balance | 1,91,65,031.95 |
 | Vendor payments out of the bank vs bills marked paid | exact (65,81,937.80) |
 | Cash reconciliation: collected, petty, recorded shortfall, banked, residual | 1,65,295.00 unexplained, and the bridge adds up |
@@ -285,6 +285,12 @@ period, an outlet, a channel or a vendor, then calls one metric. That is a delib
 choice over an LLM over SQL: the numbers have to match the sheet first, and a router can
 be read, tested and defended line by line.
 
+What that costs, said plainly: it matches a question to a known metric by keywords, so an
+unusual phrasing can land on the wrong metric, and the corpus is only a guard for the
+phrasings someone thought of. When it does not recognise a question it refuses rather
+than guessing, which is the failure mode I chose, but a question it half-recognises is the
+one place this design can still be wrong.
+
 Follow-ups narrow rather than repeat. "And for Indiranagar?" after a Zomato payout
 answer comes back with that outlet's own share of the settlements, on the same basis as
 the chain figure, so the eight outlets add up to it to the paisa. Naming an outlet, a
@@ -328,7 +334,7 @@ src/cli.py          ask one question from the shell
 Dockerfile          image build, database built at build time
 Procfile            web: python3 src/ingest.py && python3 src/web.py
 render.yaml         the same thing for Render
-tests/              18 reconciliation, 2 working-query, 14 routing, 4 Telegram,
+tests/              18 reconciliation, 3 working-query, 14 routing, 4 Telegram,
                     19 webhook, 154 adversarial questions in corpus.py
 data/               their tabs, unedited
 ```
