@@ -335,6 +335,48 @@ def payout_vs_sales_by_outlet(con, aggregator="Zomato", month="Oct-2026"):
                "GST on commission, penalties, ads and TDS, plus week-vs-month timing."])
 
 
+def payout_for_outlet(con, aggregator="Zomato", month="Oct-2026", outlet=""):
+    """One outlet's share of the month's payouts, on the same basis as the headline.
+
+    "And for Indiranagar?" after a payout answer has to come back with that outlet's
+    own numbers, not the chain again. The basis matters: on payout_date the eight
+    outlet shares add up to the chain total to the paisa, so the follow-up reconciles
+    with the number the reader just saw.
+    """
+    sql = """SELECT o.name, COUNT(*) AS settlements, SUM(p.orders) AS orders,
+                    SUM(p.net_order_value) AS net_order_value,
+                    SUM(p.payout_expected) AS payout,
+                    (SELECT SUM(payout_expected) FROM payouts
+                      WHERE aggregator = ? AND substr(payout_date,1,7) = ?) AS chain_payout
+             FROM payouts p JOIN outlets o
+                  ON o.zomato_id = p.restaurant_id OR o.swiggy_id = p.restaurant_id
+             WHERE p.aggregator = ? AND substr(p.payout_date,1,7) = ? AND o.name = ?
+             GROUP BY o.name"""
+    params = (aggregator, _ym(month), aggregator, _ym(month), outlet)
+    rows = q(con, sql, params)
+    notes = ["Payouts are dated by when the money arrived, the same basis as the "
+             "chain-wide answer, so the eight outlets add up to it to the paisa.",
+             "A settlement week that straddles a month end lands in the month it was "
+             "paid, which is why an outlet's own weeks can look uneven."]
+    columns = ["Line", "Value"]
+    if not rows:
+        return Result(headline=f"No {aggregator} payouts dated {month} for {outlet}",
+                      columns=columns, rows=[], sql=sql, params=params, notes=notes)
+    r = rows[0]
+    share = (r["payout"] / r["chain_payout"] * 100) if r["chain_payout"] else 0.0
+    return Result(
+        headline=(f"{outlet}, {aggregator} payouts dated {month}: INR {inr(r['payout'])} "
+                  f"across {r['settlements']} settlements, {share:.1f}% of the chain's "
+                  f"INR {inr(r['chain_payout'])}"),
+        columns=columns,
+        rows=[("Settlements", f"{r['settlements']}"),
+              ("Orders", f"{r['orders'] or 0:,}"),
+              ("Net order value (what customers paid)", inr(r["net_order_value"] or 0)),
+              ("Payout expected", inr(r["payout"] or 0)),
+              ("Share of the chain's payout", f"{share:.1f}%")],
+        sql=sql, params=params, notes=notes)
+
+
 # -------------------------------------------------------------- payables
 
 
