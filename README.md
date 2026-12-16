@@ -358,7 +358,7 @@ trust. The reconciliation test came first, not last - the question engine was on
 once the numbers matched to the paisa.
 
 The same tools were then pointed at the finished build as reviewers rather than helpers.
-Two other models were each given the repo and asked to break it with questions a real
+Gemini and Qwen were each given the repo and asked to break it with questions a real
 person would type. Those passes found real defects, including a crash on a question
 about the Central Kitchen, a headline that contradicted the table printed under it, and
 a comparison that charged commission to a timing story. All of them are fixed, each has
