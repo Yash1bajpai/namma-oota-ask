@@ -117,7 +117,7 @@ def order_count(con, month=None, outlet=None, channel=None):
     net = r["net_sales"] or 0
     average = net / orders if orders else 0.0
     return Result(
-        headline=f"Orders, {label}: {orders:,} across {r['days']} outlet-days",
+        headline=f"Orders, {label}: {orders:,} across {r['days']:,} outlet-days",
         columns=["Line", "Value"],
         rows=[("Outlet-days with sales", f"{r['days']:,}"),
               ("Orders", f"{orders:,}"),
