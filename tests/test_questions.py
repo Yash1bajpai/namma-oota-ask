@@ -67,6 +67,34 @@ class Routing(unittest.TestCase):
         self.assertEqual(second.intent, "sales_total")
         self.assertIn("Indiranagar", second.text)
 
+    def test_follow_up_narrows_a_payout_to_one_outlet(self):
+        """The live failure of 16 Dec: "and for Indiranagar?" after a Zomato payout
+        question came back as the chain-wide answer, same headline, same nine-row
+        table. The follow-up has to narrow, or say it cannot; repeating the
+        unnarrowed number under a narrower question is the one thing that would
+        make every other answer here untrustworthy."""
+        session = qa.Session()
+        first = self.ask("How much did Zomato pay us in October, and does it match our sales?",
+                         session)
+        self.assertIn("24,20,192.77", first.text)
+        second = self.ask("and for Indiranagar?", session, first)
+        self.assertNotEqual(second.text, first.text, "the follow-up repeated the answer")
+        self.assertIn("Indiranagar", second.text)
+        # the outlet's own share, and no chain-wide settlement table underneath it
+        self.assertIn("3,53,972.64", second.text)
+        self.assertNotIn("40 settlements", second.text)
+        # and it still reconciles to the number just shown, so the two add up
+        self.assertIn("14.6% of the chain", second.text)
+
+    def test_follow_up_on_a_chain_wide_metric_says_it_cannot_narrow(self):
+        """Same defect, other metric: a filter the previous answer cannot apply must
+        be refused out loud, not silently dropped."""
+        session = qa.Session()
+        first = self.ask("How much cash never reached the bank?", session)
+        second = self.ask("and for Indiranagar?", session, first)
+        self.assertNotEqual(second.text, first.text, "the follow-up repeated the answer")
+        self.assertIn("Indiranagar", second.text)
+
     def test_working_traces_to_sql(self):
         session = qa.Session()
         first = self.ask("How much did Zomato pay us in October?", session)
