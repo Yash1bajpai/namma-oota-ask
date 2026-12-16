@@ -335,12 +335,12 @@ data/               their tabs, unedited
 
 ## How AI tools were used
 
-Built with an AI coding agent - Instinct, the assistant I use every day - working in the
-editor and the terminal. The split that mattered: the agent wrote the loader, the metric
-layer, the router and the tests; every metric was then checked against the client's own
-Summary tab before it was allowed into an answer, and the checks are in the repo so they
-can be re-run rather than taken on trust. The reconciliation test came first, not last -
-the question engine was only built once the numbers matched to the paisa.
+Built with an AI coding agent working in the editor and the terminal. The split that
+mattered: the agent wrote the loader, the metric layer, the router and the tests; every
+metric was then checked against the client's own Summary tab before it was allowed into
+an answer, and the checks are in the repo so they can be re-run rather than taken on
+trust. The reconciliation test came first, not last - the question engine was only built
+once the numbers matched to the paisa.
 
 The same tools were then pointed at the finished build as reviewers rather than helpers.
 Gemini and Qwen were each given the repo and asked to break it with questions a real
