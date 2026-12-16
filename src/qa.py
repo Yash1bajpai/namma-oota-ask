@@ -325,17 +325,16 @@ def answer_working(session, last_answer):
         return Answer(text="Ask me a question first, then say \"show working\" and I will "
                            "show the query and the rows behind the answer.", intent="working")
     r = last_answer.result
-    text = ["How that number was produced.", "", "Query:", r.sql.strip()]
-    if r.params:
-        text += ["", "Parameters: " + str(r.params)]
-    text += ["", "Rows in the table above: %d" % len(r.rows)]
-    if r.extra_sql:
-        # Some answers are two queries: the headline comes from one and the table from
-        # another. Printing only the first told a reader with a SQL client that the
-        # number they could not reproduce was the one they were looking at.
-        for i, extra in enumerate(r.extra_sql, start=2):
-            text += ["", f"Also run, and it is where the rest of this answer comes from "
-                         f"(query {i} of {len(r.extra_sql) + 1}):", extra.strip()]
+    # One path for every query: parameters are filled in, so what is printed is what a
+    # reader can paste into a SQLite client, and the SQL sits in a fenced block that the
+    # renderers turn into a code block. Plain text let Telegram linkify "o.name" and
+    # wrapped the query mid-line, which is the opposite of checkable.
+    queries = [_literal_sql(r.sql.strip(), r.params)]
+    queries += [_literal_sql(sql.strip(), ()) for sql in r.extra_sql]
+    total = len(queries)
+    text = ["How that number was produced."]
+    for i, sql in enumerate(queries, start=1):
+        text += ["", (f"Query {i} of {total}:" if total > 1 else "Query:"), "```sql", sql, "```"]
     text += ["", "Every figure is a SQL aggregate over the tab named in the FROM clause, "
                  "so the same query in any SQLite client returns the same number."]
     return Answer(text="\n".join(text), intent="working")
@@ -450,18 +449,20 @@ def answer_payout(con, aggregator=None, month=None):
     deductions = ((t["commission"] or 0) + (t["gst_on_commission"] or 0)
                   + (t["penalties"] or 0) + (t["ads"] or 0) + (t["tds"] or 0))
     expected = t["expected"] or 0.0
+    gap = nov - pos
+    share = f", about {gap / pos * 100:.0f}% of our sales" if pos else ""
     comparison = (
-        f"Does it match our sales? Like for like, nearly: our own POS net sales through "
-        f"{agg_label} in {when} were INR {m.inr(pos)}, and {agg_label}'s net order value "
-        f"for the same settlements was INR {m.inr(nov)}, a gap of INR {m.inr(nov - pos)}. "
-        f"That gap is timing, not loss: our sales are daily, their settlement runs are "
-        f"weekly and straddle month ends, so some of what we rang up in the month was "
-        f"paid in the next run and some of what they paid was rung up in the previous "
-        f"one.\n\n"
+        f"Does it match our sales? Our own POS net sales through {agg_label} in {when} "
+        f"were INR {m.inr(pos)}; {agg_label}'s net order value for settlements paid in "
+        f"{when} was INR {m.inr(nov)}, a gap of INR {m.inr(gap)}{share}. That gap is "
+        f"timing, not loss: our sales are daily, their settlement runs are weekly and "
+        f"straddle month ends, so some of what we rang up in the month was paid in the "
+        f"next run and some of what they paid was rung up in the previous one.\n\n"
         f"The payout is smaller than net order value by design: INR {m.inr(nov)} less "
         f"INR {m.inr(deductions)} of commission, GST on commission, penalties, ads and "
-        f"TDS is INR {m.inr(expected)} expected, of which INR {m.inr(bank)} reached the "
-        f"bank and INR {m.inr(expected - bank)} is still to arrive.")
+        f"TDS is INR {m.inr(expected)} expected. Of that, INR {m.inr(bank)} of "
+        f"{agg_label} deposits dated in {when} reached the bank and INR "
+        f"{m.inr(expected - bank)} is still to arrive.")
     notes = [
         f"{t['settlements']} settlements, {t['orders'] or 0:,} orders. Every line in "
         f"this table is on the same basis: the month the settlement was paid in.",
@@ -501,9 +502,10 @@ def answer_payout_for_outlet(con, aggregator="Zomato", month="Oct-2026", outlet=
             break
     when = month or "Sep-Nov 2026"
     match = (f"Does it match? {outlet}'s own POS net sales through {aggregator} in {when} "
-             f"were INR {m.inr(pos)}, against a net order value of INR {m.inr(nov)} in the "
-             f"same settlements, a gap of INR {m.inr(nov - pos)}: the same timing "
-             f"difference as the chain, our daily sales against their weekly runs.")
+             f"were INR {m.inr(pos)}, against {aggregator}'s net order value for "
+             f"settlements paid in {when} of INR {m.inr(nov)}, a gap of INR "
+             f"{m.inr(nov - pos)}: the same timing difference as the chain, our daily "
+             f"sales against their weekly runs.")
     res.extra_sql = list(res.extra_sql) + [_literal_sql(pos_sql, pos_params)]
     return Answer(res.headline + "\n\n" + match, res.columns, res.rows, res,
                   "payout_outlet",
@@ -1340,7 +1342,7 @@ def _literal_sql(sql, params):
         quoted = "NULL" if value is None else (
             f"'{value}'" if isinstance(value, str) else str(value))
         filled = filled.replace("?", quoted, 1)
-    return filled + f"\n-- parameters were: {params}"
+    return filled
 
 
 def _category_spend(con, word, month=None):
