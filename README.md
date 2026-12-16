@@ -3,7 +3,7 @@
 A question-answering bot over the restaurant chain's finance pack for Sep-Nov 2026.
 You type a question the way an owner would ("how much did Zomato pay us in October,
 and does it match our sales?") and it answers with a number, the table behind it, and
-the query it ran.
+the queries it ran.
 
 It is not a report generator. Nothing is pre-computed and served from a template: every
 answer is built when the question is asked, from the same sheet they supplied.
@@ -148,19 +148,21 @@ keys, and no model call at answer time.
 Every figure follows one path, and there is no other path:
 
 ```
-question -> intent + filters -> one SQL query -> rows -> formatted answer
+question -> intent + filters -> SQL -> rows -> formatted answer
 ```
 
 Three things make that checkable:
 
-1. **`src/metrics.py` is where every number is produced.** Each metric is one SQL
+1. **`src/metrics.py` is where every number is produced.** Each metric is a SQL
    statement over the loaded tables, and it returns that statement with the result.
    Where a headline total is a sum of rows, the sum is computed by the query itself
    (a window function), not in Python afterwards.
-2. **Every answer that contains a figure carries the query behind it.** Type
-   `show working` and the bot prints the SQL, its parameters and the row count; paste it
-   into any SQLite client against `db/namma.db` and you get the same number.
-   `tests/test_working.py` runs every metric's own query and fails if the headline
+2. **Every answer that contains a figure carries the queries behind it.** Type
+   `show working` and the bot prints them, each one labelled and inside a code block,
+   with its parameters filled in so it can be pasted straight into any SQLite client
+   against `db/namma.db`. Most answers are one query; a few run a second one for the
+   comparison beside the headline, and every one of them is printed.
+   `tests/test_working.py` runs each metric's own query and fails if the headline
    figure is not in what that query returns, which is what stops a hand-written number
    drifting away from its data.
 3. **Their Summary tab is the referee.** `tests/test_reconcile.py` recomputes their own
@@ -171,6 +173,7 @@ Worked example - "how much did Zomato pay us in October":
 
 ```
 payouts WHERE aggregator = 'Zomato' AND payout_date LIKE '2026-10%'
+        -> SUM(net_order_value) = 32,27,579.00
         -> SUM(payout_expected) = 24,20,192.77  across 40 settlement rows
 bank_statement WHERE category = 'aggregator_receipt' AND party = 'Zomato'
              AND txn_date LIKE '2026-10%'
@@ -179,9 +182,15 @@ daily_sales WHERE channel = 'Zomato' AND month = 'Oct-2026'
         -> SUM(net_sales) = 28,83,611.00
 ```
 
-Those three numbers are different on purpose, and the answer explains why instead of
-picking one silently. Our sales are daily; their settlements are weekly runs that
-straddle month ends; the money lands a few days after the settlement date.
+Those numbers are different on purpose, and the answer explains why instead of picking
+one silently. Our POS sales are compared with their net order value, which is the same
+money before deductions: the gap between 28,83,611.00 and 32,27,579.00 (3,43,968.00,
+about 12%) is timing, because our sales are daily and their settlement runs are weekly
+and straddle month ends. The
+step down from net order value to the 24,20,192.77 payout is not timing: it is
+8,07,386.23 of commission, GST on commission, penalties, ads and TDS, and the answer
+shows that bridge line by line. The money then lands a few days after the settlement
+date, which is the 1,20,126.12 still to arrive.
 
 ## The answer key: 18 checks, all passing
 
@@ -199,7 +208,7 @@ all passing.
 | Purchases total | exact |
 | Vendor payables outstanding | 42,11,215.50 |
 | Catering receivable | 14,20,172.60 |
-| Aggregator payouts not yet received | 11,18,173.11 |
+| Aggregator payouts not yet received | 11,18,173.11 never arrived; with the 15,710.00 arrived short that is the 11,33,883.11 the payout answer calls still to arrive |
 | Aggregator short receipts | 15,710.00 |
 | Every settlement has exactly one settlement-to-bank classification (paid, never paid, arrived short) | 208 of 208 |
 | Bank closing balance | 1,91,65,031.95 |
@@ -325,7 +334,7 @@ mismatch at Whitefield", still route whole.
 ```
 src/ingest.py       CSV -> SQLite, with the cleaning rules above
 src/schema.sql      the tables
-src/metrics.py      every number the bot can say, one SQL statement each
+src/metrics.py      every number the bot can say, with the SQL that produced it
 src/qa.py           question -> intent + filters -> metric -> answer
 src/web.py          web chat and the Telegram webhook route (stdlib http.server)
 src/telegram_bot.py Telegram adapter, long polling, token from the environment
@@ -334,8 +343,8 @@ src/cli.py          ask one question from the shell
 Dockerfile          image build, database built at build time
 Procfile            web: python3 src/ingest.py && python3 src/web.py
 render.yaml         the same thing for Render
-tests/              18 reconciliation, 3 working-query, 14 routing, 4 Telegram,
-                    19 webhook, 182 adversarial questions in corpus.py
+tests/              18 reconciliation, 3 working-query, 14 routing, 5 Telegram,
+                    20 webhook, 182 adversarial questions in corpus.py
 data/               their tabs, unedited
 ```
 
@@ -349,12 +358,13 @@ trust. The reconciliation test came first, not last - the question engine was on
 once the numbers matched to the paisa.
 
 The same tools were then pointed at the finished build as reviewers rather than helpers.
-Gemini and Qwen were each given the repo and asked to break it with questions a real
-person would type. That pass found nine real defects, including a crash on a question
-about the Central Kitchen and a headline that contradicted the table printed under it.
-All nine are fixed, each has a case in `tests/corpus.py` that fails without the fix, and
-the corpus passes in full. Writing the code with a model is the easy half; the hostile
-review is what made the answers worth trusting.
+Two other models were each given the repo and asked to break it with questions a real
+person would type. Those passes found real defects, including a crash on a question
+about the Central Kitchen, a headline that contradicted the table printed under it, and
+a comparison that charged commission to a timing story. All of them are fixed, each has
+a case in `tests/corpus.py` that fails without the fix, and the corpus passes in full.
+Writing the code with a model is the easy half; the hostile review is what made the
+answers worth trusting.
 
 ## What I would do next
 
