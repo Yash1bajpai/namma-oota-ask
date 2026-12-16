@@ -183,8 +183,8 @@ class Routing(unittest.TestCase):
         """The other half of the same class: when one sentence asks two things, the
         router answers one. It must say which, instead of dropping the other silently."""
         answer = self.ask("what is the bank balance and how much did Zomato pay us in October")
-        self.assertEqual(answer.intent, "payout")
-        self.assertIn("also asks about the bank balance", answer.text)
+        self.assertEqual(answer.intent, "bank", "the first question asked is the one answered")
+        self.assertIn("also asks about the aggregator payout", answer.text)
         # the brief's own questions are single questions and must stay clean
         for question in ("How much did Zomato pay us in October, and does it match our sales?",
                          "Which vendors haven't we paid, and how much do we owe them?"):
