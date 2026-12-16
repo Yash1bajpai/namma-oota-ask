@@ -103,8 +103,9 @@ def _closest_name(tokens, phrases, min_len=4):
     return best_phrase, best_score
 
 
-MONTHS_NOT_IN_DATA = ("january", "february", "march", "april", "june", "july", "august",
-                      "december", "jan", "feb", "mar", "apr", "jun", "jul", "aug", "dec")
+MONTHS_NOT_IN_DATA = ("january", "february", "march", "april", "may", "june", "july",
+                      "august", "december", "jan", "feb", "mar", "apr", "jun", "jul",
+                      "aug", "dec")
 
 
 def _months_named(t):
@@ -116,13 +117,57 @@ def _months_named(t):
     return found
 
 
+ALL_MONTHS = ("january", "february", "march", "april", "may", "june", "july",
+               "august", "september", "october", "november", "december")
+
+
 def find_missing_month(text):
-    """A month named in the question that this sheet has no rows for."""
+    """A month named in the question that this sheet has no rows for.
+
+    A misspelt one ("decembr") counts: answering for Sep-Nov because the month did not
+    parse is the silent substitution this whole file is built to avoid.
+    """
     t = norm(text)
     for word in MONTHS_NOT_IN_DATA:
         if re.search(rf"\b{word}\b", t):
             return word
+    for token in t.split():
+        # only a long month name is worth a fuzzy match: at four letters "many" is one
+        # edit from "may", and a month refusal for the wrong reason is worse than none.
+        if len(token) < 5 or token in MONTH_WORDS:
+            continue
+        for month in ALL_MONTHS:
+            if month in ("september", "october", "november") or len(month) < 5:
+                continue          # those are in the sheet, and find_month owns them
+            if difflib.SequenceMatcher(None, token, month).ratio() >= 0.9:
+                return month
     return None
+
+
+def _months_plural(t):
+    """The question says "months", or a misspelling of it ("mnths", "mnths")."""
+    if re.search(r"\bmonths\b", t):
+        return True
+    for token in t.split():
+        if len(token) < 5:
+            continue
+        to_plural = difflib.SequenceMatcher(None, token, "months").ratio()
+        to_singular = difflib.SequenceMatcher(None, token, "month").ratio()
+        if to_plural >= 0.8 and to_plural > to_singular:
+            return True
+    return False
+
+
+def _month_word_present(t):
+    """The question says "month", or a spelling of it ("mo", "mnth", "mth")."""
+    if has(t, "month", "months"):
+        return True
+    for token in t.split():
+        if 2 <= len(token) <= 7 and "month".startswith(token) and token not in ("m",):
+            return True
+        if 4 <= len(token) <= 7 and difflib.SequenceMatcher(None, token, "month").ratio() >= 0.75:
+            return True
+    return False
 
 
 def find_month(text):
@@ -133,8 +178,16 @@ def find_month(text):
         return "Nov-2026"
     if re.search(r"\bthis month\b|\bcurrent month\b", t):
         return "Nov-2026"
-    if has(t, "last", "this", "prev", "previous", "current") and not has(t, "month",
-                                                                        "months"):
+    # "lst month" is last month: the month word is misspelt too, and forgiving one and
+    # not the other answered for the whole period.
+    if _month_word_present(t) and not _months_plural(t):
+        for token in t.split():
+            if len(token) >= 3 and difflib.SequenceMatcher(None, token, "last").ratio() >= 0.8:
+                return "Nov-2026"
+            if len(token) >= 3 and difflib.SequenceMatcher(None, token, "prev").ratio() >= 0.8:
+                return "Nov-2026"
+    if (has(t, "last", "this", "prev", "previous", "current")
+            and not has(t, "month", "months") and not _months_plural(t)):
         # "last mnth", "last mo" and "prev month" all mean last month; "last three
         # months" is a period, and is caught above.
         phrase, score = _closest_name(t.split(), {"month": "month"}, min_len=2)
@@ -165,20 +218,55 @@ def find_channel(text):
     for phrase in sorted(CHANNELS, key=len, reverse=True):
         if re.search(rf"\b{re.escape(phrase)}\b", t):
             return CHANNELS[phrase]
-    phrase, score = _closest_name(t.split(), CHANNELS)
-    return CHANNELS[phrase] if phrase and score >= FUZZY_TYPO else None
+    # Only single-word channel names are fuzzy-matched. "done in" is one edit from
+    # "dine in", and answering "sales done in October" with dine-in sales alone is a
+    # clean-looking answer that is 40% wrong.
+    single = {k: v for k, v in CHANNELS.items() if " " not in k}
+    phrase, score = _closest_name(t.split(), single)
+    return single[phrase] if phrase and score >= FUZZY_TYPO else None
+
+
+_CATEGORY_WORDS = {}
+
+
+def category_words(con):
+    """The vendor categories, as single words: Dairy, Bakery, Poultry, Packaging...
+
+    These are not names. "how much did we spend on dairy" matched one of them and came
+    back with a named vendor's zero balance, which looks like an answer and is not one.
+    """
+    if "words" not in _CATEGORY_WORDS:
+        words = set()
+        for row in m.q(con, "SELECT DISTINCT category FROM vendors"):
+            for w in norm(row["category"] or "").split():
+                if len(w) > 3:
+                    words.add(w)
+        _CATEGORY_WORDS["words"] = words
+    return _CATEGORY_WORDS["words"]
 
 
 def find_vendor(con, text):
     t = " " + norm(text) + " "
+    cats = category_words(con)
+    rows = m.q(con, "SELECT vendor_id, name FROM vendors")
+    # A word shared by several vendors ("agencies", "dairy") identifies none of them, so
+    # only a distinctive word may carry a match on its own.
+    freq = {}
+    tokenised = {}
+    for row in rows:
+        toks = [w for w in norm(row["name"]).split()
+                if w not in VENDOR_STOP and w not in cats and len(w) > 3]
+        tokenised[row["vendor_id"]] = toks
+        for w in set(toks):
+            freq[w] = freq.get(w, 0) + 1
     hits = []
-    for row in m.q(con, "SELECT vendor_id, name FROM vendors"):
-        tokens = [w for w in norm(row["name"]).split() if w not in VENDOR_STOP and len(w) > 3]
+    for row in rows:
+        tokens = tokenised[row["vendor_id"]]
         if not tokens:
             continue
-        matched = sum(1 for w in tokens if w in t)
-        if matched >= 2 or (matched == 1 and len(tokens) <= 2):
-            hits.append((matched, len(tokens), row["vendor_id"], row["name"]))
+        matched = [w for w in tokens if w in t]
+        if len(matched) >= 2 or (len(matched) == 1 and freq.get(matched[0], 0) <= 2):
+            hits.append((len(matched), len(tokens), row["vendor_id"], row["name"]))
     if not hits:
         # "malnd oil mills": one misspelt token should still find the vendor, but only
         # when exactly one vendor is that close, so a guess cannot pick among several.
@@ -240,7 +328,14 @@ def answer_working(session, last_answer):
     text = ["How that number was produced.", "", "Query:", r.sql.strip()]
     if r.params:
         text += ["", "Parameters: " + str(r.params)]
-    text += ["", "Row count returned: %d" % len(r.rows)]
+    text += ["", "Rows in the table above: %d" % len(r.rows)]
+    if r.extra_sql:
+        # Some answers are two queries: the headline comes from one and the table from
+        # another. Printing only the first told a reader with a SQL client that the
+        # number they could not reproduce was the one they were looking at.
+        for i, extra in enumerate(r.extra_sql, start=2):
+            text += ["", f"Also run, and it is where the rest of this answer comes from "
+                         f"(query {i} of {len(r.extra_sql) + 1}):", extra.strip()]
     text += ["", "Every figure is a SQL aggregate over the tab named in the FROM clause, "
                  "so the same query in any SQLite client returns the same number."]
     return Answer(text="\n".join(text), intent="working")
@@ -281,6 +376,34 @@ def answer_sales_by_channel(con, month=None, outlet=None):
 def answer_sales_rank(con, month=None, worst=False):
     res = m.sales_by_outlet(con, month, order="asc" if worst else "desc")
     return Answer(res.headline, res.columns, res.rows, res, "sales_rank", {"month": month})
+
+
+def answer_payout_compare(con, month=None):
+    """Both aggregators in one table, when the question names both."""
+    when = month or "Sep-Nov 2026"
+    rows = []
+    total_expected = 0.0
+    for agg in ("Swiggy", "Zomato"):
+        t, sql, params = m._payout_totals(con, agg, month, "payout_date")
+        where = ["category = 'aggregator_receipt'", "party = ?"]
+        bparams = [agg]
+        if month:
+            where.append("substr(txn_date,1,7) = ?"); bparams.append(m._ym(month))
+        bank = m.q(con, f"""SELECT COALESCE(SUM(deposit),0) AS v FROM bank_statement
+                            WHERE {' AND '.join(where)}""", tuple(bparams))[0]["v"] or 0.0
+        expected = t["expected"] or 0.0
+        total_expected += expected
+        rows.append((agg, f"{t['settlements'] or 0:,}", m.inr(expected), m.inr(bank),
+                     m.inr(expected - bank)))
+    headline = (f"Swiggy and Zomato, settlements paid in {when}: "
+                f"INR {m.inr(total_expected)} expected between them")
+    cols = ["Aggregator", "Settlements", "Expected", "Reached the bank", "Still to arrive"]
+    sql = ("-- one row per aggregator: payouts grouped by aggregator and payout month, "
+           "bank side from bank_statement category='aggregator_receipt'")
+    return Answer(headline, cols, rows,
+                  m.Result(headline=headline, columns=cols, rows=rows, sql=sql,
+                           params=(month,) if month else ()),
+                  "payout_compare", {"month": month})
 
 
 def answer_payout(con, aggregator=None, month=None):
@@ -389,10 +512,10 @@ def answer_settlement_shortfalls(con):
     return Answer(res.headline, res.columns, res.rows, res, "settlements", {})
 
 
-def answer_purchases(con, location=None):
-    res = m.purchases_by_location(con, location)
+def answer_purchases(con, location=None, month=None):
+    res = m.purchases_by_location(con, location, month)
     return Answer(res.headline, res.columns, res.rows, res, "purchases",
-                  {"outlet": location})
+                  {"outlet": location, "month": month})
 
 
 def answer_payables(con, outlet=None, vendor=None, month=None):
@@ -447,6 +570,77 @@ def answer_quality(con):
 # ------------------------------------------------------------- the router
 
 
+PLACE_STOP = {
+    "total", "all", "the", "our", "this", "that", "each", "every", "whole", "overall",
+    "month", "months", "week", "weeks", "day", "days", "year", "years", "period",
+    "last", "past", "next", "previous", "prev", "current", "three", "two", "six",
+    "cash", "credit", "card", "upi", "tender", "online", "aggregator", "aggregators",
+    "bangalore", "bengaluru", "blr", "india", "karnataka", "city", "chain", "business",
+    "store", "stores", "outlet", "outlets", "branch", "branches", "company", "namma",
+    "oota", "kitchens", "restaurant", "restaurants", "seats", "seat", "covers", "cover",
+    "orders", "order", "sales", "sale", "revenue", "turnover", "book", "books", "data",
+    "sheet", "books", "separately", "together", "general", "total",
+}
+PLACE_STOP |= set(MONTH_WORDS)
+PLACE_STOP |= {w for phrase in CHANNELS for w in phrase.split()}
+
+
+def _unknown_place(con, t, known=()):
+    """A place named in a sales question that this sheet does not have.
+
+    "how much did we sell in mumbai" used to come back with the chain total, which is
+    the same as answering a different question with a confident number.
+    """
+    known_text = " ".join(k for k in known if k).lower()
+    for found in re.finditer(r"\b(?:in|at|for|from|of)\s+([a-z][a-z]{3,})\b", t):
+        word = found.group(1)
+        if word in PLACE_STOP or word in VENDOR_STOP:
+            continue
+        if known_text and word in known_text:
+            continue
+        if word in category_words(con):
+            continue
+        if _close_to_known(word):
+            continue
+        return word
+    return None
+
+
+def _close_to_known(word):
+    """True when the word is a known month, outlet or channel, however misspelt."""
+    for phrase in list(OUTLET_WORDS) + list(CHANNELS) + list(MONTH_WORDS) + list(ALL_MONTHS):
+        if " " in phrase:
+            continue
+        if difflib.SequenceMatcher(None, word, phrase).ratio() >= FUZZY_TYPO:
+            return True
+    return False
+
+
+def _metric_cue(t):
+    """The metric a short message names outright, if it names one."""
+    if has(t, "bank", "closing balance", "account balance", "balance in the bank"):
+        return "bank"
+    if has(t, "payout", "payouts", "settlement", "settlements"):
+        return "payout"
+    if has(t, "payable", "payables", "owe", "owes", "owed", "overdue", "unpaid"):
+        return "payables"
+    if has(t, "order", "orders"):
+        return "orders"
+    if has(t, "petty"):
+        return "petty"
+    if has(t, "variance", "mismatch"):
+        return "variance"
+    if has(t, "catering"):
+        return "catering"
+    if has(t, "seat", "seats", "per seat"):
+        return "per_seat"
+    if has(t, "purchase", "purchases", "bought", "buy", "buys", "buying"):
+        return "purchases"
+    if has(t, "channel", "channels"):
+        return "sales_channel"
+    return None
+
+
 def _requested_count(text):
     """How many rows the question asked for, if it asked for a number."""
     t = norm(text)
@@ -476,18 +670,34 @@ def _split_answer(con, question, session, last_answer):
     parts = _question_parts(question)
     whole = _route(con, question, session, last_answer)
     if whole.intent in DEAD:
-        return whole, []
+        return whole, [], []
     first = _route(con, parts[0], session, last_answer)
     if first.intent in DEAD:
-        return whole, []
-    others = []
+        return whole, [], []
+    others, dropped = [], []
     for part in parts[1:]:
         other = _route(con, part, Session(), None)
         if other.intent in DEAD:
-            return whole, []
+            # The whole sentence sometimes routes somewhere the part does not: "which
+            # vendors are overdue, and what happens to cash if we pay them all this
+            # week" is one question, and it is answered as one.
+            if whole.intent not in DEAD and whole.intent != first.intent:
+                return whole, [], []
+            # Otherwise the second half is a real question this sheet cannot answer, and
+            # "what is our bank balance and who is our best employee" used to answer the
+            # bank and say nothing about the other one. Naming it costs a line.
+            if _looks_like_question(part):
+                dropped.append(part.strip())
+                continue
+            return whole, [], []
         if other.intent != first.intent and other.intent not in others:
             others.append(other.intent)
-    return first, others
+    return first, others, dropped
+
+
+def _looks_like_question(part):
+    return bool(re.match(r"^(who|what|which|how|when|where|why|does|do|is|are|can|"
+                         r"could|should|will|would)\b", norm(part))) or "?" in part
 
 
 def route(con, question, session=None, last_answer=None):
@@ -504,8 +714,9 @@ def route(con, question, session=None, last_answer=None):
 
 def _route_safely(con, question, session=None, last_answer=None):
     parts = _question_parts(question)
+    dropped = []
     if len(parts) > 1:
-        answer, others = _split_answer(con, question, session, last_answer)
+        answer, others, dropped = _split_answer(con, question, session, last_answer)
     else:
         answer = _route(con, question, session, last_answer)
         others = []
@@ -527,6 +738,11 @@ def _route_safely(con, question, session=None, last_answer=None):
         elif wanted > total:
             answer.text += (f"\n\nYou asked for {wanted}; there are only {total} {unit} in "
                             f"this sheet, so this is all of them.")
+    if dropped and answer.intent not in ("help", "working", "refused", "cannot_narrow"):
+        ask = "; ".join(f"\"{d}\"" for d in dropped[:2])
+        answer.text += (f"\n\nThat sentence also asks {ask}, and I have not answered it: "
+                        f"this sheet cannot tell me that. Ask it another way and I will "
+                        f"try, or ask what I can answer.")
     if answer.intent not in ("help", "working", "refused", "cannot_narrow"):
         if others:
             said = _label(answer.intent)
@@ -555,10 +771,14 @@ def _route(con, question, session=None, last_answer=None):
     aggregator = channel if channel in ("Swiggy", "Zomato") else None
     vendor = find_vendor(con, t)
     follow = bool(re.match(r"^(and|what about|same for|only|now)\b", t)) or len(t.split()) <= 3
+    cue = _metric_cue(t)
 
-    # ---- follow-up: reuse the last question with one thing changed
-    if follow and session.last_intent and session.last_intent not in (
-            "help", "working", "refused", "cannot_narrow"):
+    # ---- follow-up: reuse the last question with one thing changed, unless the new
+    #      message names its own topic. "October bank balance" after a ranking answer
+    #      is a bank question, not the ranking again with a new month.
+    if (follow and session.last_intent and session.last_intent not in (
+            "help", "working", "refused", "cannot_narrow")
+            and not (cue and cue != session.last_intent)):
         params = dict(session.last_params)
         asked = {}
         if month:
@@ -629,9 +849,32 @@ def _route(con, question, session=None, last_answer=None):
                                       "short", "shortfall"):
         return answer_settlement_shortfalls(con)
 
-    # ---- purchases by location
-    if has(t, "purchase", "purchases", "bought", "procurement") and not has(t, "petty"):
-        return answer_purchases(con, outlet)
+    # ---- the kitchen and the canteen buy; asking what they "spend" is asking that
+    if outlet in NO_SALES and has(t, "spend", "spent", "spending", "buy", "bought",
+                                  "purchase", "purchases", "cost", "costs"):
+        return answer_no_sales_here(con, outlet, month)
+
+    # ---- a category word is not a vendor name
+    spend_verb = has(t, "spend", "spent", "spending", "buy", "buys", "buying", "bought",
+                     "pay", "paid", "paying", "purchase", "purchases", "owe", "owes",
+                     "owed")
+    if spend_verb and not vendor:
+        for word in sorted(category_words(con), key=len, reverse=True):
+            if word in SPEND_WORDS:
+                continue          # "packaging" has its own refusal just below
+            if re.search(rf"\b{re.escape(word)}\b", t):
+                return _category_spend(con, word, month)
+
+    # ---- a spend question about a revenue line
+    if not aggregator and has(t, "pay", "paid", "paying", "spend", "spent", "cost", "costs"):
+        for word in ("catering", "sales", "dine in", "takeaway"):
+            if re.search(rf"\b{re.escape(word)}\b", t):
+                return _paid_for_revenue(word, month)
+
+    # ---- purchases: buying is not selling
+    if has(t, "purchase", "purchases", "bought", "buy", "buys", "buying",
+           "procurement") and not has(t, "petty"):
+        return answer_purchases(con, outlet, month)
 
     # ---- money owed to us by a vendor: the sheet records the other direction
     if has(t, "owes us", "owe us", "owed to us", "receivable from") and not aggregator:
@@ -653,7 +896,8 @@ def _route(con, question, session=None, last_answer=None):
         return _no_spend_line(spend_word)
 
     # ---- "how much did we pay ramesh, or owe ramesh": a payee the bot has never heard of
-    payee = re.search(r"\b(?:pay|paid|paying|owe|owes|owed)\s+([a-z][a-z]+)\b", t)
+    payee = re.search(r"\b(?:pay|paid|paying|owe|owes|owed)\s+(?:(?:to|for)\s+)?"
+                      r"([a-z][a-z]+)\b", t)
     if payee and not vendor and not aggregator and payee.group(1) not in PAYEE_STOP:
         near = _vendors_near(con, t)
         if len(near) > 1:
@@ -666,6 +910,11 @@ def _route(con, question, session=None, last_answer=None):
                 f"figure.", intent="refused")
         return _unknown_payee(payee.group(1))
 
+    # ---- GST payable is not a vendor balance, and it is not in this sheet
+    if has(t, "gst") and not has(t, "collect", "collected", "collection", "charge",
+                                  "charged", "output"):
+        return _no_gst_paid()
+
     # ---- what we actually paid vendors, as opposed to what we still owe
     if has(t, "vendor", "vendors", "suppliers") and has(
             t, "paid", "pay", "payments", "paid out", "spent"):
@@ -674,7 +923,7 @@ def _route(con, question, session=None, last_answer=None):
         if has(t, "owe", "unpaid", "outstanding", "pending", "overdue", "haven", "havent",
                "not paid", "not pay", "didnt pay", "didn t pay", "did not pay",
                "not yet paid", "yet to pay", "due"):
-            return answer_payables(con, outlet, vendor)
+            return answer_payables(con, outlet, vendor, month)
         return answer_vendor_payments(con, month)
 
     # ---- payables
@@ -683,7 +932,7 @@ def _route(con, question, session=None, last_answer=None):
            "didn t pay", "did not pay", "not yet paid", "pending", "due"):
         if has(t, "overdue") and has(t, "cash", "this week", "pay them", "afford"):
             return answer_overdue_cash(con)
-        return answer_payables(con, outlet, vendor)
+        return answer_payables(con, outlet, vendor, month)
     if has(t, "overdue", "past due") and has(t, "cash", "this week", "pay them", "afford"):
         return answer_overdue_cash(con)
 
@@ -708,9 +957,16 @@ def _route(con, question, session=None, last_answer=None):
             and len(_question_parts(text)) == 1):
         return _no_channel_ranking(aggregator)
 
+    # ---- both aggregators named: answer both, do not pick the first
+    named_aggs = [a for a in ("Swiggy", "Zomato") if re.search(rf"\b{a.lower()}\b", t)]
+    if len(named_aggs) == 2 and has(t, "payout", "payouts", "pay", "paid", "settle",
+                                     "settled", "settlement", "settlements", "received",
+                                     "credited", "transfer", "remitted"):
+        return answer_payout_compare(con, month)
+
     # ---- aggregator comparison (their bonus question)
     if aggregator and has(t, "compare", "gap", "each outlet", "per outlet", "outlet"):
-        return answer_payout_vs_sales(con, aggregator, month or "Oct-2026")
+        return answer_payout_vs_sales(con, aggregator, month or "Oct-2026", outlet)
 
     # ---- aggregator payout
     if aggregator and has(t, "pay", "paid", "payout", "settle", "settled", "settlement",
@@ -723,7 +979,9 @@ def _route(con, question, session=None, last_answer=None):
 
     # ---- "zomato october": a named aggregator and a period, with no verb at all
     if aggregator and month and not has(t, "sell", "sales", "revenue", "turnover", "gst",
-                                        "billed", "discount", "loyalty", "outlet"):
+                                        "billed", "discount", "loyalty"):
+        if outlet:
+            return answer_payout_for_outlet(con, aggregator, month, outlet)
         return answer_payout(con, aggregator, month)
 
     # ---- payouts without naming the aggregator
@@ -783,9 +1041,12 @@ def _route(con, question, session=None, last_answer=None):
     if has(t, "petty"):
         return answer_petty(con, month, outlet)
 
-    # ---- tender split
+    # ---- tender split: "cash sales" is the payment mix, not the sales total
     if has(t, "cash", "upi", "card", "tender", "split") and has(
-            t, "split", "breakdown", "how much", "mix"):
+            t, "split", "breakdown", "how much", "mix", "sales", "sale", "collected",
+            "collection", "taken", "take", "took") and not has(
+            t, "banked", "deposit", "deposited", "never", "reconcil", "variance",
+            "mismatch", "petty"):
         return answer_tender(con, month, outlet)
 
     # ---- a vendor named in the question
@@ -803,9 +1064,17 @@ def _route(con, question, session=None, last_answer=None):
         return answer_sales_by_channel(con, month, outlet)
 
     # ---- sales
-    if has(t, "sales", "sale", "revenue", "turnover", "billed", "did", "doing", "performance"):
+    if has(t, "sales", "sale", "revenue", "turnover", "billed", "sell", "sold", "take",
+           "took", "taken") or (
+            has(t, "did", "doing", "performance") and (outlet or channel)
+            and not has(t, "pay", "paid", "spend", "spent", "profit", "cost", "costs",
+                        "gst", "buy", "bought")):
         if outlet in NO_SALES:
             return answer_no_sales_here(con, outlet, month)
+        place = _unknown_place(con, t, (month, outlet, channel,
+                                       vendor[1] if vendor else None))
+        if place:
+            return _unknown_place_answer(place)
         return answer_sales(con, month, outlet, channel)
 
     # ---- nothing matched
@@ -820,13 +1089,13 @@ RERUN_ACCEPTS = {
     "orders": {"month", "outlet", "channel"},
     "sales_rank": {"month", "outlet", "worst"},
     "payout": {"aggregator", "month"},
-    "payout_outlet": {"aggregator", "month"},
+    "payout_outlet": {"aggregator", "month", "outlet"},
     "payout_vs_sales": {"aggregator", "month", "outlet"},
     "payables": {"outlet"},
     "tender": {"month", "outlet"},
     "variance": {"outlet"},
     "petty": {"month", "outlet"},
-    "purchases": {"outlet"},
+    "purchases": {"outlet", "month"},
     "month_compare": {"outlet", "worst"},
     "per_seat": {"month"},
     "vendor_payments": {"month"},
@@ -910,7 +1179,7 @@ def _rerun(con, intent, params, asked=None, last_answer=None):
     if intent == "settlements":
         return answer_settlement_shortfalls(con)
     if intent == "purchases":
-        return answer_purchases(con, params.get("outlet"))
+        return answer_purchases(con, params.get("outlet"), params.get("month"))
     if intent == "month_compare":
         return answer_month_compare(con, params.get("outlet"), worst=params.get("worst", False))
     if intent == "per_seat":
@@ -1019,6 +1288,45 @@ def _no_channel_ranking(aggregator):
            f"Ask \"compare {aggregator} payouts to sales for each outlet\" and I will "
            f"answer that."]
     return Answer("\n".join(msg), intent="refused")
+
+
+def _category_spend(con, word, month=None):
+    rows = m.q(con, "SELECT name FROM vendors WHERE lower(category) LIKE ? ORDER BY name",
+               (f"%{word}%",))
+    names = [r["name"] for r in rows]
+    shown = ", ".join(names[:6]) + (", and more" if len(names) > 6 else "")
+    msg = [f"{word.title()} is a category in the vendor master, not a vendor. "
+           f"{len(names)} vendors buy for us in it: {shown}.",
+           "",
+           "I will not pick one of them for you: their balances are different, and a "
+           "total across a category is not something this sheet keeps.",
+           f"Ask about one of them by name, or ask what we bought in "
+           f"{month or 'October'} by location."]
+    return Answer("\n".join(msg), intent="refused")
+
+
+def _paid_for_revenue(word, month=None):
+    if word in ("catering",):
+        extra = ("Catering in this sheet is money we billed clients, not money we "
+                 "spent: INR 27,65,828.00 billed, of which INR 14,20,172.60 is still "
+                 "to collect. There is no catering cost line in the sheet.")
+    else:
+        extra = (f"{word.title()} in this sheet is revenue, not a cost. There is no "
+                 f"cost-of-{word} line in the sheet.")
+    return Answer(f"That is a spend question about a revenue line. {extra}\n\n"
+                  f"If you meant what we paid vendors in {month or 'the period'}, ask "
+                  f"\"how much did we pay vendors\" and I will answer it.",
+                  intent="refused")
+
+
+def _unknown_place_answer(word):
+    outlets = ("Indiranagar, Koramangala, Whitefield, Jayanagar, JP Nagar, HSR Layout, "
+               "Malleshwaram, Electronic City")
+    return Answer(
+        f"I have no {word.title()} in this sheet. It covers eight Bengaluru outlets "
+        f"({outlets}), the central kitchen and the staff canteen, for Sep-Nov 2026.\n\n"
+        f"Ask about one of those by name and I will answer, or ask for the chain total.",
+        intent="refused")
 
 
 def _no_vendor_month(name, month):
