@@ -251,6 +251,12 @@ def answer_payout(con, aggregator=None, month=None):
                   "payout", {"aggregator": aggregator, "month": month})
 
 
+def answer_payout_for_outlet(con, aggregator="Zomato", month="Oct-2026", outlet=""):
+    res = m.payout_for_outlet(con, aggregator, month, outlet)
+    return Answer(res.headline, res.columns, res.rows, res, "payout_outlet",
+                  {"aggregator": aggregator, "month": month, "outlet": outlet})
+
+
 def answer_payout_vs_sales(con, aggregator="Zomato", month="Oct-2026"):
     res = m.payout_vs_sales_by_outlet(con, aggregator, month)
     return Answer(res.headline, res.columns, res.rows, res, "payout_vs_sales",
@@ -347,7 +353,8 @@ def answer_quality(con):
 
 def route(con, question, session=None, last_answer=None):
     answer = _route(con, question, session, last_answer)
-    if session is not None and answer.intent not in ("help", "working", "refused"):
+    if session is not None and answer.intent not in ("help", "working", "refused",
+                                                    "cannot_narrow"):
         session.last_intent = answer.intent
         session.last_params = {k: v for k, v in answer.params.items() if k != "notes"}
     return answer
@@ -374,18 +381,23 @@ def _route(con, question, session=None, last_answer=None):
     follow = bool(re.match(r"^(and|what about|same for|only|now)\b", t)) or len(t.split()) <= 3
 
     # ---- follow-up: reuse the last question with one thing changed
-    if follow and session.last_intent and session.last_intent not in ("help", "working"):
+    if follow and session.last_intent and session.last_intent not in (
+            "help", "working", "refused", "cannot_narrow"):
         params = dict(session.last_params)
+        asked = {}
         if month:
             params["month"] = month
+            asked["month"] = month
         if outlet:
             params["outlet"] = outlet
+            asked["outlet"] = outlet
         if aggregator:
             params["aggregator"] = aggregator
+            asked["aggregator"] = aggregator
         if params != session.last_params:
-            return _rerun(con, session.last_intent, params)
+            return _rerun(con, session.last_intent, params, asked, last_answer)
         if has(t, "match", "compare", "same", "again", "explain", "more"):
-            return _rerun(con, session.last_intent, params)
+            return _rerun(con, session.last_intent, params, asked, last_answer)
 
     # ---- "does it match our sales" straight after a payout answer
     if has(t, "match") and session.last_intent in ("payout", "payout_vs_sales"):
@@ -515,7 +527,67 @@ def _route(con, question, session=None, last_answer=None):
     return _refuse(text, month, outlet, channel)
 
 
-def _rerun(con, intent, params):
+# What each intent can actually narrow by. A follow-up that asks for a filter the
+# previous answer cannot apply must not come back with the unnarrowed number.
+RERUN_ACCEPTS = {
+    "sales_total": {"month", "outlet", "channel"},
+    "sales_channel": {"month", "outlet"},
+    "sales_rank": {"month", "outlet"},
+    "payout": {"aggregator", "month"},
+    "payout_outlet": {"aggregator", "month"},
+    "payout_vs_sales": {"aggregator", "month"},
+    "payables": {"outlet"},
+    "tender": {"month", "outlet"},
+    "variance": {"outlet"},
+    "petty": {"month", "outlet"},
+    "purchases": {"outlet"},
+    "month_compare": {"outlet", "worst"},
+    "per_seat": {"month"},
+    "vendor_payments": {"month"},
+    "bank": {"month"},
+    "overdue_list": set(),
+    "cash_recon": set(),
+    "settlements": set(),
+}
+
+NARROW_LABEL = {
+    "cash_recon": "cash never reaching the bank",
+    "settlements": "the card and UPI settlement gaps",
+    "overdue_list": "the overdue vendor list",
+    "vendor_payments": "what we paid vendors",
+    "per_seat": "sales per seat",
+    "bank": "the bank balance",
+    "payout": "the aggregator payout",
+    "payables": "what we owe vendors",
+}
+
+
+def _cannot_narrow(intent, unhonoured, last_answer=None):
+    """Say plainly that this figure has no such split, instead of repeating it."""
+    asked = " and ".join(f"{k} ({v})" for k, v in unhonoured.items())
+    label = NARROW_LABEL.get(intent, "that answer")
+    msg = [f"{label.capitalize()} cannot be split by {asked} in this sheet, so I will not "
+           f"repeat the figure I just gave as though it answered this."]
+    if last_answer is not None and last_answer.text:
+        msg += ["", "What I answered a moment ago, for the whole chain:",
+                last_answer.text.splitlines()[0]]
+    msg += ["", "Where an outlet split does exist: sales, sales by channel, Zomato and "
+                "Swiggy payouts, cash against UPI, petty cash, purchases and payables."]
+    return Answer("\n".join(msg), intent="cannot_narrow")
+
+
+def _rerun(con, intent, params, asked=None, last_answer=None):
+    unhonoured = {k: v for k, v in (asked or {}).items()
+                  if k not in RERUN_ACCEPTS.get(intent, set())}
+    if unhonoured:
+        # Payouts are recorded per settlement but tagged with the outlet, so the one
+        # filter the chain-wide payout answer cannot apply itself can still be
+        # answered properly, on the same basis, for that outlet.
+        if intent == "payout" and "outlet" in unhonoured:
+            return answer_payout_for_outlet(con, params.get("aggregator") or "Zomato",
+                                            params.get("month") or "Oct-2026",
+                                            unhonoured["outlet"])
+        return _cannot_narrow(intent, unhonoured, last_answer)
     if intent == "sales_total":
         return answer_sales(con, params.get("month"), params.get("outlet"), params.get("channel"))
     if intent == "sales_channel":
@@ -526,6 +598,10 @@ def _rerun(con, intent, params):
         return answer_sales_rank(con, params.get("month"))
     if intent == "payout":
         return answer_payout(con, params.get("aggregator"), params.get("month"))
+    if intent == "payout_outlet":
+        return answer_payout_for_outlet(con, params.get("aggregator") or "Zomato",
+                                        params.get("month") or "Oct-2026",
+                                        params.get("outlet") or "")
     if intent == "payout_vs_sales":
         return answer_payout_vs_sales(con, params.get("aggregator") or "Zomato",
                                       params.get("month") or "Oct-2026")
