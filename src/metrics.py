@@ -93,6 +93,41 @@ def sales_summary(con, month=None, outlet=None, channel=None):
     return res
 
 
+def order_count(con, month=None, outlet=None, channel=None):
+    """How many orders, narrowed the same way sales are.
+
+    The count lives in the same daily rows as net sales, so this is the same filter
+    and the same query shape; it exists because "how many orders" is a different
+    question from "how much did we sell", and answering the second when asked the
+    first is the kind of confident wrong answer this bot is built to avoid.
+    """
+    where, params = [], []
+    if month:
+        where.append("month = ?"); params.append(month)
+    if outlet:
+        where.append("outlet = ?"); params.append(outlet)
+    if channel:
+        where.append("channel = ?"); params.append(channel)
+    clause = ("WHERE " + " AND ".join(where)) if where else ""
+    sql = f"""SELECT COUNT(*) AS days, SUM(orders) AS orders, SUM(net_sales) AS net_sales
+              FROM daily_sales {clause}"""
+    r = q(con, sql, params)[0]
+    label = " ".join(part for part in [outlet, channel, month or "Sep-Nov 2026"] if part)
+    orders = r["orders"] or 0
+    net = r["net_sales"] or 0
+    average = net / orders if orders else 0.0
+    return Result(
+        headline=f"Orders, {label}: {orders:,} across {r['days']} outlet-days",
+        columns=["Line", "Value"],
+        rows=[("Outlet-days with sales", f"{r['days']:,}"),
+              ("Orders", f"{orders:,}"),
+              ("Net sales", inr(net)),
+              ("Average order value", inr(average))],
+        sql=sql, params=tuple(params),
+        notes=["An outlet-day is one outlet on one day: the sheet has a row per outlet, "
+               "channel and day, so this counts the rows that had sales on them."])
+
+
 def sales_by_outlet(con, month=None, order="desc"):
     where = "WHERE month = ?" if month else ""
     params = (month,) if month else ()
