@@ -69,8 +69,8 @@ PAGE = r"""<!doctype html>
 <body><div class="wrap">
 <header>
   <h1>Namma Oota Kitchens &mdash; ask the books</h1>
-  <p>8 Bengaluru outlets, Sep&ndash;Nov 2026. Every answer is a query over the sheet; ask
-     &ldquo;show working&rdquo; to see it.</p>
+  <p>8 Bengaluru outlets, Sep&ndash;Nov 2026. Every answer comes from SQL over the sheet;
+     ask &ldquo;show working&rdquo; to see the queries behind it.</p>
 </header>
 <div id="log"></div>
 <div class="chips" id="chips">
@@ -111,7 +111,8 @@ function addAnswer(a){
   const rest = lines.slice(1).filter(l => l.trim());
   if (rest.length) h += rest.map(l => '<p class="note">' + esc(l) + '</p>').join('');
   if (a.intent === 'working') {
-    d.innerHTML = '<pre>' + esc(a.text) + '</pre>';
+    // the working text fences its SQL for the bot; the page puts all of it in one <pre>
+    d.innerHTML = '<pre>' + esc(a.text.replace(/^```.*$/gm, '').trim()) + '</pre>';
     log.appendChild(d);
     d.scrollIntoView({behavior:'smooth', block:'end'});
     return;
