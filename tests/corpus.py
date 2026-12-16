@@ -179,7 +179,12 @@ CASES = [
     ("how much did we sell on credit", ("tender",), ("On credit",), (), "credit sales"),
     ("compare october and november sales", ("month_compare",), (), (), "two months named"),
     ("is our data complete", ("quality",), (), (), "is the data any good"),
-    ("how many orders did we take in october", ("sales_total",), ("Orders",), (), "an order count"),
+    ("how many orders did we take in october", ("orders",), ("33,610",), (), "an order count"),
+    ("how many orders at indiranagar in october", ("orders",), ("5,246",), ("33,610",),
+     "an order count narrowed by outlet"),
+    ("how many orders came through swiggy in october", ("orders",), ("8,588",), (),
+     "an order count narrowed by channel"),
+    ("total orders over the three months", ("orders",), ("94,884",), (), "order count, whole period"),
     ("what did zomato pay in oct", ("payout",), ("24,20,192.77",), (), "month abbreviated to three letters"),
     ("which outlet had the lowest sales last month", ("sales_rank",), ("Electronic City",), (),
      "lowest instead of worst"),
@@ -208,6 +213,8 @@ FOLLOWS = [
      "a follow-up that flips the ranking"),
     ("How much did Zomato pay us in October?", "what about december?", ("refused",), (), (),
      "a follow-up to a month with no data"),
+    ("how many orders did we take in october", "and for Indiranagar?", ("orders",), ("5,246",), (),
+     "narrow an order count by outlet"),
 ]
 
 
